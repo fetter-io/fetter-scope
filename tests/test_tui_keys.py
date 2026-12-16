@@ -63,7 +63,7 @@ async def test_vulns_tab_sorted_by_cvss_and_header_click():
     app = ScopeApp(model_with_hooks())
     async with app.run_test(size=SIZE) as pilot:
         await show(pilot, "5")
-        assert [(r[0], r[1], r[2]) for r in rows(app, "vulns")] == [
+        assert [(r[1], r[2], r[3]) for r in rows(app, "vulns")] == [
             ("GHSA-high", "9.1", "new"), ("GHSA-low", "2", "new"), ("GHSA-gone", "", "resolved")]
         table = app.query_one("#vulns-table", DataTable)
         assert str(table.columns["CVSS"].label) == "CVSS ▼"
@@ -71,7 +71,7 @@ async def test_vulns_tab_sorted_by_cvss_and_header_click():
         for expect in (["GHSA-gone", "GHSA-high", "GHSA-low"], ["GHSA-low", "GHSA-high", "GHSA-gone"]):
             app.post_message(DataTable.HeaderSelected(table, "ID", id_col, Text("ID")))
             await pilot.pause(0.1)
-            assert [r[0] for r in rows(app, "vulns")] == expect
+            assert [r[1] for r in rows(app, "vulns")] == expect
         assert str(table.columns["ID"].label) == "ID ▼"
 
 
@@ -224,7 +224,7 @@ async def test_duplicate_alert_fields_do_not_crash():
     app = ScopeApp(m)
     async with app.run_test(size=SIZE) as pilot:
         await show(pilot, "2")
-        assert [r[2] for r in rows(app, "alerts")] == ["lodash 4.17.15", "lodash 4.17.21"]
+        assert [r[3] for r in rows(app, "alerts")] == ["lodash 4.17.15", "lodash 4.17.21"]
         await show(pilot, "down")
         await show(pilot, "enter")
         assert "lodash 4.17.21" in str(app.screen.query_one("#detail", Static).render())
@@ -266,7 +266,7 @@ async def test_ecosystem_selector_is_global():
     app = ScopeApp(two_ecosystems(), now=lambda: T0 + 100)
     async with app.run_test(size=SIZE) as pilot:
         await show(pilot, "2")
-        assert sorted(r[1] for r in rows(app, "alerts")) == ["npm", "python", "python"]
+        assert sorted(r[2] for r in rows(app, "alerts")) == ["npm", "python", "python"]
         bar = app.query_one("#alerts-ecos", EcoBar)
         assert bar.names == [ALL, "npm", "python"]
         assert [str(b.label) for b in bar.boxes()] == ["all", "npm 1", "python 2"]
@@ -274,15 +274,15 @@ async def test_ecosystem_selector_is_global():
         assert bar.boxes()[1].has_focus
         await show(pilot, "space")                       # npm off
         assert app.hidden_ecos == {"npm"}
-        assert [r[1] for r in rows(app, "alerts")] == ["python", "python"]
+        assert [r[2] for r in rows(app, "alerts")] == ["python", "python"]
         assert [b.value for b in bar.boxes()] == [False, False, True]
         assert [b.BUTTON_INNER.strip() for b in bar.boxes()] == ["○", "○", "●"]
         await show(pilot, "3")                           # the same selection on other tabs
-        assert {r[1] for r in rows(app, "changes")} == {"python"}
+        assert {r[2] for r in rows(app, "changes")} == {"python"}
         changes_bar = app.query_one("#changes-ecos", EcoBar)
         assert [b.value for b in changes_bar.boxes()] == [False, False, True]
         await show(pilot, "5")
-        assert {r[3] for r in rows(app, "vulns")} == {"python"}
+        assert {r[4] for r in rows(app, "vulns")} == {"python"}
         await show(pilot, "e")
         await show(pilot, "right")                       # python
         await show(pilot, "o")                           # only python: no change here
@@ -290,7 +290,7 @@ async def test_ecosystem_selector_is_global():
         await show(pilot, "left")
         await show(pilot, "o")                           # only npm
         assert app.hidden_ecos == {"python"}
-        assert {r[3] for r in rows(app, "vulns")} == {"npm"}
+        assert {r[4] for r in rows(app, "vulns")} == {"npm"}
         await show(pilot, "left")
         await show(pilot, "space")                       # "all" on
         assert app.hidden_ecos == set() and len(rows(app, "vulns")) == 3

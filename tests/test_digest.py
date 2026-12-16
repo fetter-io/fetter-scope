@@ -301,3 +301,19 @@ def test_vuln_sites_from_latest_report():
     # before fetter 5.1.0, no sites
     [b] = run(report(10, "alert", new_vulns=[vuln("B")]))["vulns"]["new"]
     assert b["sites"] == [] and b["versions"] == ["1.0"]
+
+
+def test_purges_are_listed_and_failures_are_problems():
+    ok = own("purge", now=T0 + 5, ecosystem="python", package="six-1.16.0", site="/v/site",
+             command=["fetter"], removed=4, failed=0, errors=[]).event
+    bad = own("purge", now=T0 + 6, ecosystem="python", package="six-1.16.0", site="/w/site",
+              command=["fetter"], removed=1, failed=2, errors=["/w/site/six.py: Permission denied"]).event
+    d = fold([ok, bad], T0, T0 + 10)
+    assert [(p["site"], p["removed"], p["failed"]) for p in d["purged"]] == [
+        ("/v/site", 4, 0), ("/w/site", 1, 2)]
+    assert d["counts"]["purged"] == 2 and d["counts"]["eventful"]
+    assert [p["kind"] for p in d["problems"]] == ["purge"]
+    assert "2 failed (/w/site/six.py: Permission denied)" in d["problems"][0]["message"]
+    from fetter_scope import render
+    text = render.text(d)
+    assert "PURGED" in text.upper() and "six-1.16.0 (python)" in text and "2 purged packages" in text

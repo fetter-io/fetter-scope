@@ -159,6 +159,16 @@ def _problems(d: dict) -> list[Section]:
     return [Section("Problems", items, level=2, tone="warn")] if items else []
 
 
+def _purged(d: dict) -> list[Section]:
+    """Packages removed on purpose (fetter's purge-pattern, from the TUI)."""
+    items = [Item(title=f"{p.get('package')} ({p.get('ecosystem')})",
+                  meta=f"{p.get('site')} · {when(p.get('time'))} · {p.get('removed') or 0} removed"
+                       + (f", {p['failed']} failed" if p.get("failed") else ""),
+                  tone="warn" if p.get("failed") else "")
+             for p in d.get("purged") or []]
+    return [Section("Purged", items, level=2)] if items else []
+
+
 def _transient(d: dict) -> list[Section]:
     t = d["transient"]
     items = []
@@ -236,7 +246,7 @@ def sections(d: dict, alerts_only: bool = False) -> list[Section]:
     head = [Section("Alerts", level=2, tone="bad")] if alerts else []
     if alerts_only:
         return head + alerts
-    return head + alerts + _problems(d) + _transient(d) + _changes(d) + _resolved(d)
+    return head + alerts + _problems(d) + _purged(d) + _transient(d) + _changes(d) + _resolved(d)
 
 
 def headline(d: dict) -> str:
@@ -246,8 +256,9 @@ def headline(d: dict) -> str:
                            ("new_hooks", "new hook", ""), ("downgrades", "downgrade", ""),
                            ("new_violations", "new violation", ""), ("changes", "change", ""),
                            ("transient", "transient item", ""), ("problems", "problem", ""),
+                           ("purged", "purged package", ""),
                            ("resolved_vulns", "resolved vulnerability", "resolved vulnerabilities")):
-        if c[key]:
+        if c.get(key):
             bits.append(plural(c[key], one, many))
     return ", ".join(bits) if bits else "Nothing changed."
 

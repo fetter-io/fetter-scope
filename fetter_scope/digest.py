@@ -300,6 +300,7 @@ def fold(entries: Iterable[dict], start: float, end: float, *,
     """
     reports: list[tuple[float | None, dict]] = []
     problems: list[dict] = []
+    purged: list[dict] = []          # packages removed with fetter's purge-pattern, from the TUI
     scan_times: list[float] = []
     alert_reports: list[dict] = []
     system: dict = {}
@@ -325,6 +326,14 @@ def fold(entries: Iterable[dict], start: float, end: float, *,
                                  "message": f"{e.get('mail', 'mail')} mail failed: {e.get('error', '')}"})
             elif kind in _PROBLEM_KINDS:
                 problems.append({"kind": kind, "time": t, "message": str(e.get("message", ""))})
+            elif kind == "purge":
+                item = {k: e.get(k) for k in ("ecosystem", "package", "site", "removed", "failed")}
+                purged.append(item | {"time": t})
+                if e.get("failed") or e.get("error"):
+                    why = e.get("error") or "; ".join(e.get("errors") or [])
+                    problems.append({"kind": "purge", "time": t, "message":
+                                     f"purge of {e.get('package')} from {e.get('site')}: "
+                                     f"{e.get('failed') or 0} failed ({why})"})
             continue
         match kind:
             case "start":
@@ -445,6 +454,7 @@ def fold(entries: Iterable[dict], start: float, end: float, *,
                        "resolved": [_with_times(tr, tr.last_item) for tr in x_res]},
         "transient": transient,
         "problems": problems,
+        "purged": purged,
         "latest_scan": None if last_scan is None else {
             "time": _t(last_scan), "origins": last_scan.get("origins"),
             "sites": last_scan.get("sites"), "packages": last_scan.get("packages"),
@@ -475,10 +485,11 @@ def counts(d: dict) -> dict:
         "resolved_violations": len(d["violations"]["resolved"]),
         "transient": sum(len(v) for v in d["transient"].values()),
         "problems": len(d["problems"]),
+        "purged": len(d.get("purged") or []),
         "alert_reports": len(d["alert_reports"]),
     }
     c["eventful"] = bool(d["status"] != "unchanged" or c["problems"] or c["transient"]
-                         or c["changes"] or c["resolved_vulns"])
+                         or c["changes"] or c["resolved_vulns"] or c["purged"])
     return c
 
 

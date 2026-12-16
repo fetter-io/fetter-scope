@@ -116,7 +116,8 @@ def cmd_tui(args: argparse.Namespace) -> int:
     app = ScopeApp(model, runtime=runtime, store=store, mailer=mailer, period=cfg.fetter.period,
                    baseline=cfg.fetter.baseline or "rolling", fetter_version=probe.version_str,
                    theme=cfg.tui.theme,
-                   load_config=lambda: config_mod.load(cfg.home, args.config))
+                   load_config=lambda: config_mod.load(cfg.home, args.config),
+                   fetter_binary=resolved.path, fetter_args=tuple(cfg.fetter.args))
     runtime.tap = app.ingest
     app.run()
     return 0
@@ -159,8 +160,13 @@ def cmd_attach(args: argparse.Namespace) -> int:
     # with a home, its saved inventory; the followed stream tops it up (earlier reports are skipped)
     model = Model(feed_limit=cfg.tui.feed_limit, attached=True,
                   inventory=open_inventory(store) if store is not None else Inventory())
+    # purge runs fetter-scope's own fetter, as the user running attach
+    probe = fetter_bin.probe(fetter_bin.resolve(cfg.fetter, home).path)
     ScopeApp(model, follow_path=path, store=store, period=cfg.fetter.period,
-             baseline=cfg.fetter.baseline or "rolling", theme=cfg.tui.theme).run()
+             baseline=cfg.fetter.baseline or "rolling", theme=cfg.tui.theme,
+             fetter_version=probe.version_str if probe.ok else "",
+             fetter_binary=probe.path if probe.ok else None,
+             fetter_args=tuple(cfg.fetter.args)).run()
     return 0
 
 

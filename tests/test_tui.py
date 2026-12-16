@@ -48,9 +48,9 @@ async def test_tabs_fill_from_model():
         assert app.query_one("#ecosystems", DataTable).row_count == 1
         await show(pilot, "2")
         alerts = rows(app, "alerts")
-        assert len(alerts) == 6 and alerts[0][0] == "downgrade"   # newest first
+        assert len(alerts) == 6 and alerts[0][1] == "downgrade"   # newest first
         await show(pilot, "3")
-        assert [r[0] for r in rows(app, "changes")] == ["downgraded", "added"]
+        assert [r[1] for r in rows(app, "changes")] == ["downgraded", "added"]
         assert "since the last report, folded" in text(app, "#changes-mode")
         await show(pilot, "4")
         assert len(rows(app, "live")) == 2
@@ -70,7 +70,7 @@ async def test_filter_and_toggle():
         assert box.has_focus and not box.disabled
         await pilot.press(*"kind:down")
         await pilot.pause(0.1)
-        assert [r[3] for r in rows(app, "changes")] == ["lodash"]
+        assert [r[4] for r in rows(app, "changes")] == ["lodash"]
         await show(pilot, "enter")                     # back to the table, filter kept
         assert app.query_one("#changes-table").has_focus
         await show(pilot, "2")                          # other tabs are unfiltered
@@ -88,7 +88,7 @@ async def test_alert_detail():
         await show(pilot, "2")
         table = app.query_one("#alerts-table", DataTable)
         table.move_cursor(row=next(i for i, r in enumerate(rows(app, "alerts"))
-                                   if r[4].startswith("GHSA-p6mc")))
+                                   if r[5].startswith("GHSA-p6mc")))
         await show(pilot, "enter")
         assert isinstance(app.screen, AlertDetail)
         detail = str(app.screen.query_one("#detail", Static).render())

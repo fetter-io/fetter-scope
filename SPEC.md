@@ -15,7 +15,7 @@ This document is preliminary: it fixes the scope and the contract with fetter, a
 - **fetter is the source of truth.** Every finding shown or mailed comes from a fetter event. fetter-scope never re-derives vulnerabilities, hooks or versions. It only folds reports together over time (see Digest).
 - **The stream is the only interface.** fetter-scope reads `monitor-diff json` events and never fetter's cache or baseline files. Unknown events and fields are ignored, the rule fetter's own schema 1 readers follow.
 - **No silent gaps.** A fetter crash, a failed scan, an audit fetter reports as unavailable, or a failed email is shown and recorded. None of them is ever shown as "unchanged".
-- **Read-only toward the system.** fetter-scope never installs, removes or "accepts" anything except through fetter's own commands. For example, a fixed baseline is written by `fetter monitor-diff save`.
+- **Read-only toward the system.** fetter-scope never installs, removes or "accepts" anything except through fetter's own commands. For example, a fixed baseline is written by `fetter monitor-diff save`, and a package is removed only by fetter's `purge-pattern`, at the user's request, after a preview (see Purge).
 - **Local and private.** Reports contain user names, host names and paths. They go only to the configured recipient, and nothing is sent anywhere else.
 
 ## Picking this up
@@ -25,7 +25,7 @@ This document is preliminary: it fixes the scope and the contract with fetter, a
 ### Where we are
 
 - **All milestones (1–8) are done.** Milestones 5, 6 and 8 were committed in `d4da057`.
-- **Uncommitted**: milestone 7 (`examples/`, README, and the `dotenv` systemd credential in `config.py`), and the ecosystem selector (`EcoBar` in `tui.py`, `Model.ecosystems`; see Displays); check `git status`. The maintainer commits.
+- **Uncommitted**: purge from the TUI (`fetter_scope/purge.py`, `PurgeScreen` and `x` in `tui.py`, the `purge` entry in `events.py`/`digest.py`/`render.py`; see Purge); check `git status`. The maintainer commits.
 - **Service tested** 2026-11-16 in a Debian trixie container (systemd 257, Docker Desktop, aarch64) with fetter 5.1.0 built by cargo. These were confirmed:
   - the `--all-users` scan of another user's 0700 home;
   - the credential (token not in the environment);
@@ -232,6 +232,7 @@ Folding is pure: event dicts in, a JSON-serializable digest dict out (stored wit
 | `/` | filter the current tab; Escape clears |
 | `t` | Changes: folded since the last digest, or every report |
 | `e` | focus the ecosystem selector (Alerts, Changes, Live, Vulnerabilities, Hooks); there, `o` shows only the focused ecosystem |
+| `x` | purge the selected row's package (Alerts, Vulnerabilities, Changes; in a detail screen, including a site's): see Purge |
 | `1`–`9` | switch tabs (Overview, Alerts, Changes, Live, Vulnerabilities, Sites, Hooks, Mail, Log) |
 | Enter, Escape | open and close a row's detail (alert, vulnerability, hook, site) |
 | `l` | reload `config.toml` (mail settings and credentials only; a change to fetter settings is reported as needing a restart; a file with errors is not applied) |
@@ -245,6 +246,33 @@ Column headers sort, as in assistant-bom: ascending, then descending, then the o
     - Execution is allowed only in `/opt/fetter-scope`, `/usr/bin`, `/usr/local/bin` and the libraries, because fetter runs the interpreters it discovers and the capability is passed on to them. Trusted users' homes can be allowed by a drop-in.
     - The rest is the standard hardening: read-only system and homes, hidden secrets, syscall filter, no W+X memory, outbound network only.
   - **launchd** (`examples/launchd/io.fetter.fetter-scope.plist`): a per-user LaunchAgent with the usual `~/.fetter-scope`. It restarts on failure (throttled to 10 minutes), runs at background priority with umask 0077, and has a 45 s exit timeout. The TUI can then `attach` to the stored stream to view it. `fetter-scope`, `tui` and `run` without `--headless` open the TUI running fetter; it first replays the pending period from `events/`, so the tabs are not empty at start.
+
+## Purge
+
+A package can be removed from where it is installed, from the TUI, with fetter's `purge-pattern`. That is fetter's command, run at the user's request; fetter-scope only chooses the scope and shows a preview first.
+
+**What fetter does:** `purge-pattern --pattern P` removes every package matching `P` (`name-version`, glob) from every installed site its scan finds. It does not prompt, has no dry run, logs each removal only with `--log` (`Removing file: "…"`, `Failed to remove file "…": error`), and exits 0 whether or not removals failed. fetter 5.1.0 through 5.4.1 purge Python packages only; `unpack-*` reads every ecosystem's installed files.
+
+**Scope:** each purge is narrowed to one site with `-E <ecosystem> --origin <origin> --cache-duration 0`. Of the configured global args only `--user-site` is kept: discovery flags such as `--root` take several values, so this is an allow list. `-E` matters because one path can be an origin for several ecosystems (fetter's `infer_origins`).
+
+**Ecosystems** are added in one place, `purge.PURGEABLE`: per ecosystem, the first fetter version whose `purge-pattern` removes it, and a *scoper* mapping a site to the origin that limits fetter to that site (a `Scope`: the origin, and the paths that must be the user's own). Python's maps a site to its virtual environment (the nearest ancestor with `pyvenv.cfg`), whose `bin/python3` fetter runs. A site outside a venv is refused, because an interpreter's origin spans several sites. Adding npm, say, is one entry, `Support((5, N, 0), npm_scope)`, with `npm_scope` mapping `…/node_modules` to its project directory. The UI, preview, purge, log and digest assume no ecosystem. An entry newer than the running fetter is not offered, and the message says which version is needed.
+
+**Eligibility** (`purge.check`), in order:
+1. the ecosystem is in `PURGEABLE` and the running fetter is recent enough;
+2. a version is known (not a `removed` change);
+3. the site is known;
+4. the scoper returns a `Scope`;
+5. every path the scope names is owned by the user running fetter-scope. That keeps purge from running another user's interpreter as them, or as root in an attached service view.
+
+**Flow:**
+- `x` on a row, or the Purge… button in its detail (Enter), opens a dialog. Rows that can be purged are marked `⌫` in the first column of Alerts (vulnerability and downgrade rows), Vulnerabilities (new ones) and Changes (added, upgraded, downgraded). A site's detail offers its packages with open vulnerabilities.
+- The dialog lists the sites, or packages, to choose from. One is preselected when there is only one; with several, none are. Rows that are not offered are listed with the reason.
+- For each chosen target, the dialog previews with `unpack-files --pattern N-V write --delimiter TAB -o FILE` under the same scope and lists the files.
+- **Purge is enabled only when every chosen preview names its own site and package and nothing else.** A venv with `include-system-site-packages` whose preview names system sites is refused.
+- Purge runs `--log purge-pattern --pattern N-V` per target. Success is judged from the log, not the exit code.
+- Each purge is logged as a `purge` entry (see Storage) and shown as a notification. In launch mode fetter-scope then requests a `report`, so the removal shows at once. In attach mode the service's next scan shows it.
+
+**In the digest:** every purge is listed under "Purged" and makes the digest eventful. One with failed removals is also a Problem.
 
 ## Mail
 
@@ -277,7 +305,7 @@ mail/YYYY-MM-DDTHHMM.json   each digest sent (the folded dict), with .html and .
 - `sites.json` is written (temp file and rename) after each report by `run` and the TUI running fetter; on start it is topped up from stored reports after its `through`. `attach` reads it from the home of an `events/` directory it follows.
 - Retention: `events/` older than 90 days is removed (`[store] retention_days`). Files under `mail/` are kept.
 - Writes are append-and-flush for events, and temp-file-and-rename for `state.json`.
-- fetter-scope's own entries are JSON objects shaped like events, with `"source": "fetter-scope"` (fetter's readers ignore them as unknown events): `launch` (pid, command), `fetter-exit` (code, expected, restart_in, terminated), `stderr` (line), `stdout` (a stdout line that is not an event), `control` (a command written), `protocol-error`, `supervisor-error` (restarts stopped), and `stale-stop` (a fetter left running by an earlier fetter-scope was stopped).
+- fetter-scope's own entries are JSON objects shaped like events, with `"source": "fetter-scope"` (fetter's readers ignore them as unknown events): `launch` (pid, command), `fetter-exit` (code, expected, restart_in, terminated), `stderr` (line), `stdout` (a stdout line that is not an event), `control` (a command written), `protocol-error`, `supervisor-error` (restarts stopped), `stale-stop` (a fetter left running by an earlier fetter-scope was stopped), and `purge` (ecosystem, package, site, command, removed, failed, errors: a package removed from the TUI; see Purge).
 - `state.json` holds the running fetter's pid and binary while it runs, for the stale-process check.
 
 ## Repository layout
@@ -300,6 +328,7 @@ fetter_scope/
   scheduler.py          digest and alert timing; pure given "now"
   model.py              what the TUI shows, folded from entries (no Textual; tested directly)
   sites.py              open vulnerabilities per site over all history (Inventory; folding pure, saved as sites.json)
+  purge.py              purge one package from one site: the ecosystem registry (PURGEABLE), scoping, preview, fetter's purge-pattern
   tui.py                the Textual app
 examples/
   systemd/              fetter-scope.service (a locked-down system service), its config.toml and credentials.env
@@ -345,12 +374,14 @@ No test runs a real fetter scan, sends mail, or touches the network.
 
 ## Out of scope for now
 
-- Acting on findings: purging packages or accepting a baseline. These remain fetter commands, run by the user.
+- Accepting a baseline, `purge-invalid`, and purging several packages at once. Purging one package from one site is supported (see Purge).
 - Multiple systems. That is fetter.io's job (`monitor-scan`); fetter-scope is one system, one stream.
 - An LLM-written summary, which assistant-bom has. This could be added later under the same rule: it only explains numbers it is given.
 - Notifications other than email (Slack, webhooks, desktop). The delivery interface should allow adding them.
 
 ## Open questions
+
+- **Purge in fetter:** `purge-pattern` has no per-site scope, no dry run, and exits 0 when removals fail, so fetter-scope scopes by origin, previews with `unpack-files`, and parses `--log`. A `--site DIR` scope would replace the per-ecosystem scopers with one generic function, and would allow purging from sites outside a venv. A `--dry-run`, and a non-zero exit on failure, would also help. Purge for ecosystems other than Python is planned in fetter; each becomes one `PURGEABLE` entry here.
 
 - **Transient changes in fetter:** fetter's reports already miss changes that appear and disappear between two of its reports. Should fetter-scope set `report_period = period` by default so that every scan can be reported (the default above), or should fetter accumulate them itself (fetter SPEC milestone 27 follow-up)?
 - **Net classification after folding:** for the net kind of a folded package change (first `from` → last `to`), should fetter add a `compare` field, or a small `fetter compare-versions` command, rather than relying on the last step's kind?

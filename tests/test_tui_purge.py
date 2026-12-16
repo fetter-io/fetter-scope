@@ -1,0 +1,151 @@
+import asyncio
+import json
+
+from textual.widgets import Button, Static
+
+from fetter_scope.events import parse_line
+from fetter_scope.model import Model
+from fetter_scope.tui import Detail, PurgeScreen, ScopeApp
+from tests.test_digest import T0, report, vuln
+from tests.test_purge import fake_fetter, make_venv
+from tests.test_tui import SIZE, rows, show, until
+
+
+def model(site: str) -> Model:
+    """One report: a python finding at `site` (six 1.16.0) and an npm finding."""
+    py = vuln("PYSEC-six", key="six", version="1.16.0", score=9.8)
+    py["package"]["ecosystem"] = "python"
+    py["sites"] = [site]
+    m = Model(attached=True)
+    m.add(parse_line(json.dumps(report(10, status="alert", new_vulns=[vuln("GHSA-npm"), py]))))
+    return m
+
+
+class Runtime:
+    """Enough of a Runtime for purge: a sink, and a supervisor that accepts a report request."""
+
+    class Supervisor:
+        pending = None
+
+        def __init__(self):
+            self.requests = []
+
+        async def request(self, command):
+            self.requests.append(command)
+            f = asyncio.get_running_loop().create_future()
+            f.set_result({"event": "scan"})
+            return f
+
+    def __init__(self, app_model):
+        self.supervisor = self.Supervisor()
+        self.entries = []
+        self.model = app_model
+
+    def sink(self, p):
+        self.entries.append(p)
+        self.model.add(p)
+
+    async def run(self):                  # the app runs it as a worker; idle until the app exits
+        await asyncio.Event().wait()
+
+
+def app_for(tmp_path, **kw):
+    site = make_venv(tmp_path)
+    m = model(str(site))
+    app = ScopeApp(m, fetter_version="5.1.0", fetter_binary=fake_fetter(tmp_path),
+                   now=lambda: T0 + 100, **kw)
+    notes = []
+    app.notify = lambda message, **k: notes.append(message)
+    return app, site, notes
+
+
+def row_index(app, tab, eco):
+    return next(i for i, r in enumerate(rows(app, tab)) if r[2] == eco)
+
+
+async def test_purge_mark_and_ineligible_row(tmp_path):
+    app, _, notes = app_for(tmp_path)
+    async with app.run_test(size=SIZE) as pilot:
+        await show(pilot, "2")
+        marks = {r[2]: r[0] for r in rows(app, "alerts")}
+        assert marks == {"python": "⌫", "npm": ""}
+        app.query_one("#alerts-table").move_cursor(row=row_index(app, "alerts", "npm"))
+        await show(pilot, "x")
+        assert not isinstance(app.screen, PurgeScreen)
+        assert notes[-1] == "cannot purge: fetter 5.1.0 purges python only, not npm"
+
+
+async def test_preview_purge_logs_and_requests_a_report(tmp_path):
+    app, site, notes = app_for(tmp_path)
+    app.runtime = runtime = Runtime(app.model)
+    async with app.run_test(size=SIZE) as pilot:
+        await show(pilot, "2")
+        app.query_one("#alerts-table").move_cursor(row=row_index(app, "alerts", "python"))
+        await show(pilot, "x")
+        assert isinstance(app.screen, PurgeScreen)
+        go = app.screen.query_one("#purge-go", Button)
+        await until(pilot, lambda: not go.disabled)
+        assert "six-1.16.0 at " in str(app.screen.query_one("#purge-preview", Static).render())
+        assert "4 files" in str(app.screen.query_one("#purge-preview", Static).render())
+        await pilot.click("#purge-go")
+        await until(pilot, lambda: not isinstance(app.screen, PurgeScreen))
+        assert not (site / "six-1.16.0.dist-info").exists()
+        entry = runtime.entries[-1].event
+        assert (entry["event"], entry["package"], entry["site"], entry["removed"], entry["failed"]) \
+            == ("purge", "six-1.16.0", str(site), 4, 0)
+        assert any(m.startswith("purged six-1.16.0") for m in notes)
+        await until(pilot, lambda: runtime.supervisor.requests == ["report"])
+        await show(pilot, "9")
+        assert any("purged six-1.16.0 (python)" in r[2] for r in rows(app, "log"))
+
+
+async def test_preview_naming_another_site_keeps_purge_disabled(tmp_path, monkeypatch):
+    app, site, _ = app_for(tmp_path)
+    other = make_venv(tmp_path, "system")
+    monkeypatch.setenv("FAKE_PURGE_EXTRA_SITE", str(other))
+    async with app.run_test(size=SIZE) as pilot:
+        await show(pilot, "2")
+        app.query_one("#alerts-table").move_cursor(row=row_index(app, "alerts", "python"))
+        await show(pilot, "x")
+        status = app.screen.query_one("#purge-preview", Static)
+        await until(pilot, lambda: "would also remove" in str(status.render()))
+        assert app.screen.query_one("#purge-go", Button).disabled
+        await show(pilot, "escape")
+        assert not isinstance(app.screen, PurgeScreen)
+        assert (site / "six-1.16.0.dist-info").exists()
+
+
+async def test_escape_cancels_without_purging(tmp_path, monkeypatch):
+    calls = tmp_path / "calls.txt"
+    monkeypatch.setenv("FAKE_PURGE_CALLS", str(calls))
+    app, site, _ = app_for(tmp_path)
+    async with app.run_test(size=SIZE) as pilot:
+        await show(pilot, "5")                        # Vulnerabilities: the python one is first (CVSS)
+        await show(pilot, "x")
+        go = app.screen.query_one("#purge-go", Button)
+        await until(pilot, lambda: not go.disabled)
+        await show(pilot, "escape")
+        assert not isinstance(app.screen, PurgeScreen)
+    assert (site / "six-1.16.0.dist-info").exists()
+    assert "purge-pattern" not in calls.read_text() and "unpack-files" in calls.read_text()
+
+
+async def test_detail_and_site_detail_offer_purge(tmp_path):
+    app, _, _ = app_for(tmp_path)
+    async with app.run_test(size=SIZE) as pilot:
+        await show(pilot, "2")
+        app.query_one("#alerts-table").move_cursor(row=row_index(app, "alerts", "npm"))
+        await show(pilot, "enter")
+        assert isinstance(app.screen, Detail) and not app.screen.query("#detail-purge")
+        assert "Cannot purge: fetter 5.1.0 purges python only" in str(
+            app.screen.query_one("#detail", Static).render())
+        await show(pilot, "escape")
+        await show(pilot, "6")                        # Sites: the venv site has the finding
+        table = app.query_one("#sites-table")
+        idx = next(i for i, r in enumerate(rows(app, "sites")) if "site-packages" in r[8])
+        table.move_cursor(row=idx)
+        await show(pilot, "enter")
+        assert isinstance(app.screen, Detail) and app.screen.query("#detail-purge")
+        await pilot.click("#detail-purge")
+        await until(pilot, lambda: isinstance(app.screen, PurgeScreen))
+        assert len(app.screen.plans) == 1

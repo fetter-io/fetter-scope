@@ -75,6 +75,7 @@ mail/              each digest and alert sent (JSON, HTML, text)
 | `/`, Escape | filter the current tab (`key:value` words match a column, e.g. `eco:npm kind:down`), clear |
 | `t` | Changes: since the last digest, or every report |
 | `e` | the ecosystem selector: Left/Right, space toggles, `o` only this one, Down back to the table |
+| `x` | purge the selected row's package (see below) |
 | Enter, Escape | open and close a row's detail |
 | `l` | reload `config.toml` (mail settings apply at once; fetter settings need a restart) |
 | `q` | quit; fetter is stopped (`q` again terminates it now) |
@@ -121,6 +122,15 @@ A digest is sent at each boundary of `every` when something happened (or always,
 `send_unchanged`); one missed while nothing was running is sent at the next start. A failed send
 is retried with backoff and the period does not advance, so nothing is dropped. `fetter-scope
 check` verifies the credentials without sending.
+
+**Purge.** `x` on a row marked `⌫` (Alerts, Vulnerabilities, Changes), or the Purge… button
+in a row's or a site's detail, removes that package with fetter's `purge-pattern`.
+- **Scope:** it is limited to the one site you choose, and to a virtual environment you own (fetter
+  purges Python packages only so far).
+- **Preview:** a dialog lists exactly the files fetter would delete. Purge stays disabled if the
+  preview names any other site.
+- **Record:** each purge is logged, listed in the next digest, and followed by a report so the
+  removal shows at once.
 
 ## Running as a service
 

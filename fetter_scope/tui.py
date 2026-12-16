@@ -12,7 +12,8 @@ package, ID or hook, `u` its URL; `l` reloads mail settings; `/` filters the cur
 (`key:value` words match a column, other words any column; Escape clears); `t` switches Changes
 between the folded digest view and every report; `e` focuses the ecosystem selector (a row of
 checkboxes above the Alerts, Changes, Live, Vulnerabilities and Hooks tables, one selection for
-all of them; `o` there shows only the focused ecosystem); Enter opens a row's detail; `q` quits,
+all of them; `o` there shows only the focused ecosystem); `x` purges the selected row's package
+with fetter's purge-pattern, after a preview (see purge.py); Enter opens a row's detail; `q` quits,
 stopping fetter first. Column headers sort (again to reverse, a third time for the original order).
 """
 import asyncio
@@ -32,13 +33,15 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import (Checkbox, DataTable, Footer, Input, Label, Sparkline, Static,
-                             TabbedContent, TabPane)
+from textual.widgets import (Button, Checkbox, DataTable, Footer, Input, Label, SelectionList,
+                             Sparkline, Static, TabbedContent, TabPane)
 
+from fetter_scope import purge as purge_mod
 from fetter_scope import render
 from fetter_scope.digest import last_digest_end
-from fetter_scope.events import Parsed, summary
-from fetter_scope.model import AlertItem, Model, digest_change_rows, matches
+from fetter_scope.events import Parsed, own, summary
+from fetter_scope.model import AlertItem, ChangeRow, Model, digest_change_rows, matches
+from fetter_scope.purge import Plan, Target
 from fetter_scope.render import plural
 from fetter_scope.sites import CRITICAL, HIGH, UNNAMED, SiteRow, site_rows
 from fetter_scope.store import Store
@@ -46,6 +49,8 @@ from fetter_scope.store import Store
 TABS = ("overview", "alerts", "changes", "live", "vulns", "sites", "hooks", "mail", "log")
 ECO_TABS = ("alerts", "changes", "live", "vulns", "hooks")   # with the ecosystem selector
 ALL = "*"                                                    # the selector's "all" checkbox
+PURGE_TABS = ("alerts", "vulns", "changes")                  # with the ⌫ column and `x`
+PURGE_MARK = "⌫"
 REFRESH = 0.5          # seconds between view refreshes (only when the model changed)
 DIGEST_EVERY = 10.0    # seconds between recomputing the pending digest while entries arrive
 MAIL_REPORT_WAIT = 120  # `m`: seconds to wait for fetter's report before sending anyway
@@ -286,24 +291,78 @@ def site_detail(row: SiteRow) -> Text:
     return out
 
 
+# purge targets ------------------------------------------------------------------------
+
+def _target(eco: str, pkg: dict | None, site: str) -> Target:
+    pkg = pkg or {}
+    return Target(eco or pkg.get("ecosystem", ""), pkg.get("name") or pkg.get("key", ""),
+                  str(pkg.get("version", "")), site or "")
+
+
+def vuln_targets(v: dict) -> list[Target]:
+    """A finding's package at each site naming it (one target with no site if none is named)."""
+    pkg = v.get("package") or {}
+    sites = [s for s in v.get("sites") or [] if isinstance(s, str)]
+    return [_target("", pkg, s) for s in sites] or [_target("", pkg, "")]
+
+
+def alert_targets(a: AlertItem) -> list[Target]:
+    if a.type == "vuln":
+        return vuln_targets(a.data)
+    if a.type == "downgrade":
+        return [_target(a.ecosystem, a.data.get("to"), a.data.get("site", ""))]
+    return []                                   # hooks and violations are not installed packages
+
+
+def change_targets(c: ChangeRow) -> list[Target]:
+    if c.change in ("added", "upgraded", "downgraded", "changed") and c.to:
+        return [Target(c.ecosystem, c.name, c.to, c.site)]
+    return []                                   # removed: nothing installed to purge
+
+
+def site_targets(row: SiteRow) -> list[Target]:
+    """The distinct packages with open vulnerabilities at a site."""
+    if row.path == UNNAMED:
+        return []
+    seen: dict[Target, None] = {}
+    for v in row.vulns:
+        seen[_target(row.ecosystem, v.get("package"), row.path)] = None
+    return list(seen)
+
+
 class Detail(ModalScreen):
     """A row's detail; `c` and `u` copy its ID (or package) and URL."""
     BINDINGS = [Binding("escape,q,enter", "dismiss", "Close"),
-                Binding("c", "copy", "Copy"), Binding("u", "copy_url", "Copy URL")]
+                Binding("c", "copy", "Copy"), Binding("u", "copy_url", "Copy URL"),
+                Binding("x", "purge", "Purge…")]
     DEFAULT_CSS = """
     Detail { align: center middle; }
     Detail > VerticalScroll { width: 90%; height: auto; max-height: 80%; border: round $accent;
         background: $surface; padding: 1 2; }
+    Detail #detail-purge { margin-top: 1; }
     """
 
-    def __init__(self, text: Text, copy: tuple[str, str] = ("", "")):
+    def __init__(self, text: Text, copy: tuple[str, str] = ("", ""),
+                 purge: list[Target] | None = None):
         super().__init__()
         self.text = text
         self.copy = copy
+        self.purge = purge or []
 
     def compose(self) -> ComposeResult:
         with VerticalScroll():
             yield Static(self.text, id="detail")
+            if self.purge:
+                yield Button("Purge…", variant="error", id="detail-purge", compact=True)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "detail-purge":
+            self.action_purge()
+
+    def action_purge(self) -> None:
+        targets = self.purge
+        self.dismiss()
+        self.app.open_purge(targets)
 
     def action_copy(self) -> None:
         self.app.copy_text(self.copy[0])
@@ -313,6 +372,116 @@ class Detail(ModalScreen):
 
 
 AlertDetail = Detail      # the name milestone 5 used
+
+
+class PurgeScreen(ModalScreen):
+    """Confirm a purge: choose the sites (or packages), see exactly what fetter would remove,
+    then remove it. Purge is enabled only when every chosen preview names its own site and
+    nothing else. Dismissed with the results, or None if cancelled."""
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+    DEFAULT_CSS = """
+    PurgeScreen { align: center middle; }
+    PurgeScreen > Vertical { width: 90%; height: auto; max-height: 85%; border: round $error;
+        background: $surface; padding: 1 2; }
+    PurgeScreen SelectionList { height: auto; max-height: 12; margin: 1 0; }
+    PurgeScreen #purge-status { height: auto; max-height: 14; }
+    PurgeScreen #purge-buttons { height: auto; margin-top: 1; }
+    PurgeScreen #purge-buttons Button { margin-right: 2; }
+    """
+
+    def __init__(self, items: list[tuple[Target, Plan | str]]):
+        super().__init__()
+        self.plans = [(t, p) for t, p in items if isinstance(p, Plan)]
+        self.refused = [(t, p) for t, p in items if not isinstance(p, Plan)]
+        self.previews: dict[int, purge_mod.Preview] = {}
+        self.pending: set[int] = set()
+        self.running = False
+
+    def compose(self) -> ComposeResult:
+        names = sorted({t.pattern for t, _ in self.plans})
+        with Vertical():
+            yield Static(Text.assemble(
+                ("Purge ", "bold"), (", ".join(names), "bold red"),
+                "\nfetter's purge-pattern deletes the files listed below; this cannot be undone. "
+                "Choose where (space toggles):", style=""), id="purge-title")
+            yield SelectionList(*[(Text.assemble(t.pattern, "  ", (t.site, "dim")), i,
+                                   len(self.plans) == 1)
+                                  for i, (t, _) in enumerate(self.plans)], id="purge-list")
+            with VerticalScroll(id="purge-status"):
+                yield Static(id="purge-preview")
+            if self.refused:
+                yield Static(Text("\n".join(f"not offered: {t.pattern} at {t.site or '?'}: {why}"
+                                            for t, why in self.refused), style="dim"))
+            with Horizontal(id="purge-buttons"):
+                yield Button("Purge", variant="error", id="purge-go", disabled=True)
+                yield Button("Cancel", id="purge-cancel")
+
+    def on_mount(self) -> None:
+        self.query_one(SelectionList).focus()
+        self.refresh_state()
+
+    def selected(self) -> list[int]:
+        return sorted(self.query_one(SelectionList).selected)
+
+    def on_selection_list_selected_changed(self, event) -> None:
+        self.refresh_state()
+
+    def refresh_state(self) -> None:
+        lines = Text()
+        ready = bool(self.selected()) and not self.running
+        for i in self.selected():
+            t, plan = self.plans[i]
+            if i not in self.previews:
+                ready = False
+                lines.append(f"{t.pattern} at {t.site}: previewing…\n", style="dim")
+                if i not in self.pending:
+                    self.pending.add(i)
+                    self.run_worker(self._preview(i))
+                continue
+            pv = self.previews[i]
+            why = pv.refusal(t)
+            if why:
+                ready = False
+                lines.append(f"{t.pattern} at {t.site}: {why}\n", style="yellow")
+                continue
+            lines.append(f"{t.pattern} at {t.site}: {plural(len(pv.artifacts), 'file')} "
+                         "and directories to remove\n", style="bold")
+            for a in pv.artifacts[:8]:                  # relative to the site shown above
+                rel = os.path.relpath(a, t.site) if a.startswith(t.site.rstrip("/") + "/") else a
+                lines.append(f"    {rel}\n", style="dim")
+            if len(pv.artifacts) > 8:
+                lines.append(f"    … and {len(pv.artifacts) - 8} more\n", style="dim")
+        if not self.selected():
+            lines.append("Nothing chosen.", style="dim")
+        self.query_one("#purge-preview", Static).update(lines)
+        self.query_one("#purge-go", Button).disabled = not ready
+
+    async def _preview(self, i: int) -> None:
+        self.previews[i] = await purge_mod.preview(self.plans[i][1])
+        self.pending.discard(i)
+        self.refresh_state()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "purge-cancel":
+            self.action_cancel()
+        elif event.button.id == "purge-go" and not self.running:
+            self.running = True
+            self.refresh_state()
+            self.run_worker(self._purge(self.selected()))
+
+    async def _purge(self, chosen: list[int]) -> None:
+        results = []
+        for i in chosen:
+            t, plan = self.plans[i]
+            self.query_one("#purge-preview", Static).update(Text(f"purging {t.pattern} at {t.site}…"))
+            r = await purge_mod.purge(plan)
+            self.app.record_purge(t, plan, r)
+            results.append((t, r))
+        self.dismiss(results)
+
+    def action_cancel(self) -> None:
+        if not self.running:
+            self.dismiss(None)
 
 
 class EcoBox(Checkbox):
@@ -441,12 +610,14 @@ class ScopeApp(App):
         Binding("slash", "filter", "Filter"),
         Binding("t", "toggle_changes", "Folded/all", show=False),
         Binding("e", "ecosystems", "Ecosystems"),
+        Binding("x", "purge", "Purge"),
     ] + [Binding(str(i), f"tab('{tab}')", tab, show=False) for i, tab in enumerate(TABS, 1)]
 
     def __init__(self, model: Model, *, runtime=None, follow_path: Path | None = None,
                  store: Store | None = None, mailer=None, period: int | None = None,
                  baseline: str = "rolling", fetter_version: str = "", theme: str = "",
                  load_config: Callable | None = None,
+                 fetter_binary: Path | None = None, fetter_args: tuple[str, ...] = (),
                  now: Callable[[], float] = time.time):
         super().__init__()
         self.model = model
@@ -459,9 +630,13 @@ class ScopeApp(App):
         self.fetter_version = fetter_version
         self.theme_name = theme
         self.load_config = load_config
+        self.fetter_binary = fetter_binary       # for purge (a separate fetter, not monitor-diff)
+        self.fetter_args = tuple(fetter_args)
         self.now = now
+        self.purgeable: dict[str, dict[str, list[Target]]] = {}   # tab → row key → targets
+        self._purge_checked: dict[Target, Plan | str] = {}
         self.filters: dict[str, str] = {}
-        self.sorts: dict[str, tuple[int, bool] | None] = {"vulns": (1, True)}   # CVSS, high first
+        self.sorts: dict[str, tuple[int, bool] | None] = {"vulns": (2, True)}   # CVSS, high first
         self.targets: dict[str, dict[str, tuple[str, str]]] = {}   # tab → row key → (copy, url)
         self.details: dict[str, dict[str, AlertItem | SiteRow]] = {}   # tab → row key → detail item
         self.folded = True
@@ -646,8 +821,97 @@ class ScopeApp(App):
         item = self.details.get(tab, {}).get(key)
         if item is not None:
             text = site_detail(item) if isinstance(item, SiteRow) else alert_detail(item, self.model)
-            self.push_screen(Detail(text,
-                                    self.targets.get(tab, {}).get(key, ("", ""))))
+            targets = (site_targets(item) if isinstance(item, SiteRow)
+                       else self.purgeable.get(tab, {}).get(key, []))
+            offer = self._purge_offer(targets, text)
+            self.push_screen(Detail(text, self.targets.get(tab, {}).get(key, ("", "")), offer))
+
+    # purge ------------------------------------------------------------------------
+
+    def purge_check(self, t: Target) -> Plan | str:
+        """A Plan to purge `t`, or why not (cached: it checks ownership on disk)."""
+        if t not in self._purge_checked:
+            self._purge_checked[t] = purge_mod.check(t, self.fetter_version, self.fetter_binary,
+                                                     self.fetter_args)
+        return self._purge_checked[t]
+
+    def _purge_mark(self, targets: list[Target]) -> str:
+        return PURGE_MARK if any(isinstance(self.purge_check(t), Plan) for t in targets) else ""
+
+    def _purge_offer(self, targets: list[Target], text: Text) -> list[Target]:
+        """The targets a detail screen offers to purge; when none can be, say why in `text`."""
+        if not targets:
+            return []
+        if any(isinstance(self.purge_check(t), Plan) for t in targets):
+            text.append("\n\nx purges it (fetter's purge-pattern; you confirm first)", style="dim")
+            return targets
+        text.append(f"\n\nCannot purge: {self.purge_check(targets[0])}", style="dim")
+        return []
+
+    def _selected_key(self, tab: str) -> str | None:
+        table = self._table(tab)
+        if table is None or not table.row_count:
+            return None
+        try:
+            return table.coordinate_to_cell_key(table.cursor_coordinate).row_key.value
+        except Exception:          # noqa: BLE001 - no cursor
+            return None
+
+    def action_purge(self) -> None:
+        tab = self.active_tab
+        if tab not in PURGE_TABS:
+            self.notify("purge is on the Alerts, Vulnerabilities and Changes tabs, and in a "
+                        "site's detail (Enter on Sites)", severity="warning")
+            return
+        key = self._selected_key(tab)
+        self.open_purge(self.purgeable.get(tab, {}).get(key, []) if key else [])
+
+    def open_purge(self, targets: list[Target]) -> None:
+        if not targets:
+            self.notify("nothing to purge on this row: not an installed package", severity="warning")
+            return
+        items = [(t, self.purge_check(t)) for t in targets]
+        if not any(isinstance(p, Plan) for _, p in items):
+            self.notify(f"cannot purge: {items[0][1]}", severity="warning", timeout=8)
+            return
+        self.push_screen(PurgeScreen(items), self._purged)
+
+    def record_purge(self, t: Target, plan: Plan, r: purge_mod.Result) -> None:
+        """Log a purge as a fetter-scope entry: in events/ (and so the Log tab and the digest)."""
+        extra = {"error": r.error} if r.error else {}
+        p = own("purge", ecosystem=t.ecosystem, package=t.pattern, site=t.site,
+                command=plan.purge_cmd, removed=r.removed, failed=r.failed,
+                errors=r.errors[:5], **extra)
+        if self.runtime is not None:
+            self.runtime.sink(p)                # stored, and back into the model through the tap
+            return
+        if self.store is not None:
+            try:
+                self.store.append(p)            # the followed events/ directory brings it in
+                return
+            except OSError:
+                pass
+        self.model.add(p)
+
+    def _purged(self, results: list[tuple[Target, purge_mod.Result]] | None) -> None:
+        if not results:
+            return
+        self._purge_checked.clear()
+        for t, r in results:
+            if r.ok:
+                self.notify(f"purged {t.pattern} from {t.site}: {plural(r.removed, 'file')} "
+                            "and directories removed", timeout=8)
+            else:
+                why = r.error or "; ".join(r.errors[:2]) or "nothing was removed"
+                self.notify(f"purge of {t.pattern} from {t.site}: {r.removed} removed, "
+                            f"{r.failed} failed ({why})", severity="error", timeout=12)
+        if any(r.removed for _, r in results):
+            if self.runtime is not None:
+                self.run_worker(self._request("report"))    # show the removal now
+            else:
+                self.notify("the next scan of the stream you follow will show the removal",
+                            timeout=6)
+        self.refresh_views(force=True)
 
     # copy -------------------------------------------------------------------------
 
@@ -944,7 +1208,7 @@ class ScopeApp(App):
 
     def draw_alerts(self) -> None:
         q = self.filters.get("alerts", "")
-        rows, targets, details, counts = [], {}, {}, {}
+        rows, targets, details, counts, purgeable = [], {}, {}, {}, {}
         for a in reversed(self.model.alerts):
             fields = {"type": a.type, "eco": a.ecosystem, "name": a.subject, "site": a.site,
                       "detail": a.detail}
@@ -952,10 +1216,12 @@ class ScopeApp(App):
                 continue
             if not self._eco_pass(counts, a.ecosystem):
                 continue
-            rows.append((a.key, [Text(a.type, style=TYPE_STYLE.get(a.type, "")), a.ecosystem,
+            purgeable[a.key] = alert_targets(a)
+            rows.append((a.key, [Text(self._purge_mark(purgeable[a.key]), style="red"),
+                                 Text(a.type, style=TYPE_STYLE.get(a.type, "")), a.ecosystem,
                                  Text(a.subject, style="bold"), a.site, a.detail,
                                  hhmm(a.time), self.mailed(a.time)],
-                         [None] * 5 + [a.time, None]))
+                         [None] * 6 + [a.time, None]))
             if a.type == "vuln":
                 targets[a.key] = (a.data.get("id", ""), a.data.get("url", ""))
             else:
@@ -967,7 +1233,8 @@ class ScopeApp(App):
              "first: new vulnerabilities, hooks, downgrades and violations. Enter shows one.") if m.reports else "No report yet: alerts appear with fetter's reports.",
             style="dim"))
         self._show_ecos("alerts", counts)
-        self._draw("alerts", ["Type", "Ecosystem", "Package / hook", "Site", "Detail",
+        self.purgeable["alerts"] = purgeable
+        self._draw("alerts", [PURGE_MARK, "Type", "Ecosystem", "Package / hook", "Site", "Detail",
                               "Reported", "Mailed"], rows, targets, details)
 
     def draw_changes(self) -> None:
@@ -984,7 +1251,7 @@ class ScopeApp(App):
             items = list(reversed(self.model.changes))
             mode = f"Package changes since {since}, every report, newest first"
         self.query_one("#changes-mode", Static).update(Text(mode + "  (t switches)", style="dim"))
-        rows, targets, counts = [], {}, {}
+        rows, targets, counts, purgeable = [], {}, {}, {}
         for c in items:
             fields = {"kind": c.change, "eco": c.ecosystem, "site": c.site, "name": c.name,
                       "from": c.frm, "to": c.to}
@@ -992,12 +1259,15 @@ class ScopeApp(App):
                 continue
             if not self._eco_pass(counts, c.ecosystem):
                 continue
-            rows.append((c.key, [Text(c.change, style=KIND_STYLE.get(c.change, "")), c.ecosystem,
+            purgeable[c.key] = change_targets(c)
+            rows.append((c.key, [Text(self._purge_mark(purgeable[c.key]), style="red"),
+                                 Text(c.change, style=KIND_STYLE.get(c.change, "")), c.ecosystem,
                                  c.site, Text(c.name, style="bold"), c.frm, c.to, hhmm(c.time)],
-                         [None] * 6 + [c.time]))
+                         [None] * 7 + [c.time]))
             targets[c.key] = (c.name, "")
         self._show_ecos("changes", counts)
-        self._draw("changes", ["Kind", "Ecosystem", "Site", "Name", "From", "To", "Reported"],
+        self.purgeable["changes"] = purgeable
+        self._draw("changes", [PURGE_MARK, "Kind", "Ecosystem", "Site", "Name", "From", "To", "Reported"],
                    rows, targets)
 
     def draw_live(self) -> None:
@@ -1030,7 +1300,7 @@ class ScopeApp(App):
         self.query_one("#vulns-mode", Static).update(Text(
             f"Since the last digest ({hhmm(d['start'])}): new, resolved and transient" if d
             else "Since the last digest: nothing recorded yet", style="dim"))
-        rows, targets, details, counts = [], {}, {}, {}
+        rows, targets, details, counts, purgeable = [], {}, {}, {}, {}
         groups = [] if d is None else [("new", d["vulns"]["new"]),
                                        ("resolved", d["vulns"]["resolved"]),
                                        ("transient", d["transient"]["vulns"])]
@@ -1047,20 +1317,23 @@ class ScopeApp(App):
                 if not self._eco_pass(counts, pkg.get("ecosystem", "")):
                     continue
                 mailed = "mailed" if v.get("mailed") else ""
-                rows.append((key, [Text(v.get("id", "?"), style="bold"),
+                purgeable[key] = vuln_targets(v) if status == "new" else []   # resolved: gone
+                rows.append((key, [Text(self._purge_mark(purgeable[key]), style="red"),
+                                   Text(v.get("id", "?"), style="bold"),
                                    Text("" if score is None else f"{score:g}", justify="right"),
                                    Text(status, style=KIND_STYLE.get(status, "")),
                                    pkg.get("ecosystem", ""),
                                    f"{pkg.get('name', '?')} {pkg.get('version', '')}".strip(),
                                    v.get("source", ""), mailed, v.get("summary", ""),
                                    hhmm(v.get("first"))],
-                             [None, score] + [None] * 6 + [v.get("first")]))
+                             [None, None, score] + [None] * 6 + [v.get("first")]))
                 targets[key] = (v.get("id", ""), v.get("url", ""))
                 details[key] = AlertItem(key, "vuln", pkg.get("ecosystem", ""),
                                          f"{pkg.get('name', '?')} {pkg.get('version', '')}".strip(),
                                          "", "", v.get("first") or 0, v, score)
         self._show_ecos("vulns", counts)
-        self._draw("vulns", ["ID", "CVSS", "Status", "Ecosystem", "Package", "Source", "Mailed",
+        self.purgeable["vulns"] = purgeable
+        self._draw("vulns", [PURGE_MARK, "ID", "CVSS", "Status", "Ecosystem", "Package", "Source", "Mailed",
                              "Summary", "Seen"], rows, targets, details)
 
     def draw_sites(self) -> None:

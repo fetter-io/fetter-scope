@@ -19,10 +19,11 @@ KNOWN_EVENTS = ("start", "scan", "report", "error")
 # launch (command, pid), fetter-exit (code, expected, restart_in), stderr (line), stdout (a
 # non-JSON stdout line), control (command written), protocol-error (message), supervisor-error
 # (message: restarts stopped), stale-stop (pid: a fetter left from an earlier run), mail (mail:
-# digest or alert, subject, result, error).
+# digest or alert, subject, result, error), purge (ecosystem, package, site, command, removed,
+# failed, errors: a package removed with fetter's purge-pattern from the TUI).
 SOURCE = "fetter-scope"
 OWN_EVENTS = ("launch", "fetter-exit", "stderr", "stdout", "control", "protocol-error",
-              "supervisor-error", "stale-stop", "mail")
+              "supervisor-error", "stale-stop", "mail", "purge")
 
 
 class Duration(TypedDict):
@@ -311,6 +312,11 @@ def summary(p: Parsed) -> str:
                 text += f" ({g('error')})"
         case "stale-stop":
             text = f"stopped a fetter left running by an earlier fetter-scope (pid {g('pid')})"
+        case "purge":
+            text = (f"purged {g('package')} ({g('ecosystem')}) from {g('site')}: "
+                    f"{g('removed', 0)} removed, {g('failed', 0)} failed")
+            if g("error"):
+                text += f" ({g('error')})"
         case _:
             text = f"{p.kind} (unknown event)"
     return prefix + text
