@@ -340,3 +340,12 @@ async def test_changes_and_live_status_name_what_they_compare_with():
         app.refresh_views(force=True)
         await pilot.pause(0.1)
         assert text(app, "#changes-mode").startswith("Package changes since the baseline")
+
+
+async def test_refresh_after_widgets_are_gone_is_a_no_op():
+    """The refresh timer can tick during shutdown, after the screen's widgets are removed."""
+    app = ScopeApp(loaded("quiet", attached=True))
+    async with app.run_test(size=SIZE) as pilot:
+        await pilot.pause(0.1)
+        await app.query_one("#header").remove()
+        app.refresh_views(force=True)                     # raised NoMatches before

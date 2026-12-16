@@ -129,3 +129,45 @@ def test_established_baseline_replaces_the_set_unless_the_audit_failed():
                    new_vulns=[at(vuln("A", source="existing"), "/p")]))
     [a] = i.vulns.values()
     assert a["id"] == "A" and a["sites"] == ["/p"] and a["first"] == T0 + 10
+
+
+def test_a_package_gone_from_one_site_leaves_its_other_sites():
+    """fetter resolves a finding only once no site has it; a removal or upgrade at one site
+    takes the finding off that site."""
+    i = inv(report(10, "alert", new_vulns=[at(vuln("A"), "/p", "/q"), at(vuln("B", key="x"), "/p"),
+                                           at(vuln("C", key="y"), "/r")]),
+            report(20, packages=[pc("removed", "lodash", frm="1.0", site="/p"),
+                                 pc("upgraded", "x", frm="1.0", to="2.0", site="/p"),
+                                 pc("removed", "y", frm="9.9", site="/r")]))     # another version
+    assert {v["id"]: v["sites"] for v in i.vulns.values()} == {"A": ["/q"], "C": ["/r"]}
+    i.apply(report(30, packages=[pc("removed", "lodash", frm="1.0", site="/q")]))
+    assert [v["id"] for v in i.vulns.values()] == ["C"]
+
+
+def test_a_changed_package_at_the_same_version_keeps_its_findings():
+    i = inv(report(10, "alert", new_vulns=[at(vuln("A"), "/p")]),
+            report(20, packages=[pc("changed", "lodash", frm="1.0", to="1.0", site="/p")]))
+    assert [v["id"] for v in i.vulns.values()] == ["A"]
+
+
+def test_findings_without_sites_are_left_alone():
+    i = inv(report(10, "alert", new_vulns=[vuln("A")]),
+            report(20, packages=[pc("removed", "lodash", frm="1.0", site="/p")]))
+    assert [v["id"] for v in i.vulns.values()] == ["A"]
+
+
+def purge(site, failed=0, removed=3, **kw) -> dict:
+    return parse_line(json.dumps({"schema": 1, "event": "purge", "source": "fetter-scope",
+                                  "time": {"secs": int(T0 + 15), "nanos": 0}, "ecosystem": "npm",
+                                  "package": "lodash-1.0", "name": "lodash", "version": "1.0",
+                                  "site": site, "removed": removed, "failed": failed,
+                                  **kw})).event
+
+
+def test_a_successful_purge_takes_the_package_off_its_site_at_once():
+    r = report(10, "alert", new_vulns=[at(vuln("A"), "/p", "/q")])
+    for kept in (purge("/p", failed=1), purge("/p", removed=0), purge("/p", error="timeout")):
+        assert [v["sites"] for v in inv(r, kept).vulns.values()] == [["/p", "/q"]]
+    i = inv(r, purge("/p"))
+    assert [v["sites"] for v in i.vulns.values()] == [["/q"]] and i.through == T0 + 10
+    assert not inv(r, purge("/p"), purge("/q")).vulns

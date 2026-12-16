@@ -201,7 +201,8 @@ def alert_detail(item: AlertItem, model: Model) -> Text:
         if value in (None, ""):
             return
         out.append(f"{label:<10}", style="dim")
-        out.append(f"{value}\n", style=style)
+        out.append(str(value), style=style)
+        out.append("\n")
 
     d = item.data
     out.append(f"{item.type.upper()}  ", style=TYPE_STYLE.get(item.type, "bold"))
@@ -253,12 +254,13 @@ def score_style(score: float | None) -> str:
     return "bold red" if score >= CRITICAL else "red" if score >= HIGH else "yellow" if score >= 4 else ""
 
 
-def site_detail(row: SiteRow) -> Text:
+def site_header(row: SiteRow) -> Text:
+    """A site's summary, above its packages."""
     out = Text()
     out.append("SITE  ", style="bold")
     out.append(f"{row.path}\n\n", style="bold")
     for label, value in (("ecosystem", row.ecosystem),
-                         ("open", f"{plural(row.open, 'vulnerability')} in "
+                         ("open", f"{plural(row.open, 'vulnerability', 'vulnerabilities')} in "
                                   f"{plural(row.packages, 'package')}"),
                          ("CVSS", "" if row.max is None else
                           f"max {row.max:g}, median {row.median:g}; {row.critical} critical, "
@@ -274,19 +276,57 @@ def site_detail(row: SiteRow) -> Text:
                    "(monitor_diff_v1_*.json in fetter's cache directory) and start again: the next "
                    "report re-establishes it, listing every existing vulnerability with its "
                    "sites.\n", style="dim")
+    return out
+
+
+def site_packages(row: SiteRow) -> list[tuple[Target, list[dict]]]:
+    """A site's open findings grouped by package, the highest CVSS first (`row.vulns` order)."""
+    groups: dict[Target, list[dict]] = {}
     for v in row.vulns:
-        pkg = v.get("package") or {}
+        groups.setdefault(_target(row.ecosystem, v.get("package"), row.path), []).append(v)
+    return list(groups.items())
+
+
+def package_heading(t: Target, vulns: list[dict]) -> Text:
+    scores = [s for v in vulns if isinstance(s := v.get("score"), (int, float))]
+    top = max(scores, default=None)
+    out = Text()
+    out.append(f"{t.name} {t.version}".strip(), style="bold")
+    out.append(f"  {plural(len(vulns), 'vulnerability', 'vulnerabilities')}", style="dim")
+    if top is not None:
+        out.append("  max ", style="dim")
+        out.append(f"{top:g}", style=score_style(top))
+    return out
+
+
+def package_vulns(vulns: list[dict]) -> Text:
+    """A package's findings; continuation lines are indented without the style, so an
+    underlined URL is underlined only under its text."""
+    out = Text()
+    for v in vulns:
         s = v.get("score")
-        out.append("\n")
+        out.append("  ")
         out.append(f"{s:>4g}  " if isinstance(s, (int, float)) else "   –  ",
                    style=score_style(s if isinstance(s, (int, float)) else None))
         out.append(f"{v.get('id', '?')}", style="bold")
-        out.append(f"  {pkg.get('name', '?')} {pkg.get('version', '')}  ")
-        out.append(f"since {hhmm(v.get('first'))}\n", style="dim")
+        out.append(f"  since {hhmm(v.get('first'))}\n", style="dim")
         if v.get("summary"):
-            out.append(f"      {v['summary']}\n")
+            out.append(f"        {v['summary']}\n")
         if v.get("url"):
-            out.append(f"      {v['url']}\n", style="underline")
+            out.append("        ")
+            out.append(v["url"], style="underline")
+            out.append("\n")
+    return out
+
+
+def site_detail(row: SiteRow) -> Text:
+    """The whole site detail as text (what SiteDetail shows, without its buttons)."""
+    out = site_header(row)
+    for t, vulns in site_packages(row):
+        out.append("\n")
+        out.append_text(package_heading(t, vulns))
+        out.append("\n")
+        out.append_text(package_vulns(vulns))
     out.append("\nc copies the path", style="dim")
     return out
 
@@ -322,12 +362,7 @@ def change_targets(c: ChangeRow) -> list[Target]:
 
 def site_targets(row: SiteRow) -> list[Target]:
     """The distinct packages with open vulnerabilities at a site."""
-    if row.path == UNNAMED:
-        return []
-    seen: dict[Target, None] = {}
-    for v in row.vulns:
-        seen[_target(row.ecosystem, v.get("package"), row.path)] = None
-    return list(seen)
+    return [] if row.path == UNNAMED else [t for t, _ in site_packages(row)]
 
 
 class Detail(ModalScreen):
@@ -372,6 +407,83 @@ class Detail(ModalScreen):
 
 
 AlertDetail = Detail      # the name milestone 5 used
+
+
+class SiteDetail(Detail):
+    """A site's detail: its open findings grouped by package, each package with its own Purge
+    button, and "Purge many…" at the top to choose several. It stays open over the purge, and
+    marks what was purged."""
+    DEFAULT_CSS = """
+    SiteDetail .pkg { height: auto; margin-top: 1; }
+    SiteDetail .pkg Button { margin-right: 1; min-width: 9; }
+    SiteDetail .pkg .pkg-heading { width: 1fr; height: auto; }
+    SiteDetail .pkg-vulns { height: auto; }
+    SiteDetail #detail-purge { margin: 1 0 0 0; }
+    SiteDetail #site-foot { margin-top: 1; }
+    """
+
+    def __init__(self, row: SiteRow, copy: tuple[str, str], offer: list[Target],
+                 checks: dict[Target, Plan | str], header: Text):
+        super().__init__(header, copy, offer)
+        self.row = row
+        self.groups = site_packages(row)
+        self.checks = checks
+        self.buttons: dict[str, Target] = {}
+
+    def eligible(self) -> list[Target]:
+        return [t for t in self.purge if isinstance(self.checks.get(t), Plan)]
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll():
+            self.text.rstrip()
+            yield Static(self.text, id="detail")
+            many = len(self.eligible())
+            if many:
+                yield Button("Purge many…" if many > 1 else "Purge…", variant="error",
+                             id="detail-purge", compact=True)
+            for i, (t, vulns) in enumerate(self.groups):
+                heading = package_heading(t, vulns)
+                plan = self.checks.get(t) if self.purge else None
+                with Horizontal(classes="pkg"):
+                    if isinstance(plan, Plan):
+                        bid = f"pkg-purge-{i}"
+                        self.buttons[bid] = t
+                        yield Button("Purge", variant="error", id=bid, compact=True)
+                    elif self.eligible() and plan is not None:
+                        heading.append(f"  cannot purge: {plan}", style="dim")
+                    yield Static(heading, classes="pkg-heading")
+                body = package_vulns(vulns)
+                body.rstrip()
+                yield Static(body, classes="pkg-vulns")
+            yield Static(Text("c copies the path" + (", x purges many" if many > 1 else
+                                                    ", x purges" if many else ""), style="dim"),
+                         id="site-foot")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.prevent_default()        # Textual would also run Detail's handler (it walks the MRO)
+        event.stop()
+        bid = event.button.id or ""
+        if bid == "detail-purge":
+            self.action_purge()
+        elif bid in self.buttons:
+            self.app.open_purge([self.buttons[bid]], then=self._done)
+
+    def action_purge(self) -> None:
+        targets = self.eligible()
+        if targets:
+            self.app.open_purge(targets, then=self._done)
+
+    def _done(self, results: list[tuple[Target, purge_mod.Result]] | None) -> None:
+        """Mark each purged package's button, so the list stays usable for the next one."""
+        for t, r in results or []:
+            for bid, bt in self.buttons.items():
+                if bt == t:
+                    b = self.query_one(f"#{bid}", Button)
+                    b.label, b.disabled = ("Purged" if r.ok else "Failed"), True
+            if r.ok and t in self.purge:
+                self.purge.remove(t)
+        if not self.eligible() and self.query("#detail-purge"):
+            self.query_one("#detail-purge", Button).disabled = True
 
 
 class PurgeScreen(ModalScreen):
@@ -446,8 +558,10 @@ class PurgeScreen(ModalScreen):
                 continue
             lines.append(f"{t.pattern} at {t.site}: {plural(len(pv.artifacts), 'file')} "
                          "and directories to remove\n", style="bold")
+            site = purge_mod.local(t.site)
             for a in pv.artifacts[:8]:                  # relative to the site shown above
-                rel = os.path.relpath(a, t.site) if a.startswith(t.site.rstrip("/") + "/") else a
+                full = purge_mod.local(a)
+                rel = os.path.relpath(full, site) if full.startswith(site.rstrip("/") + "/") else a
                 lines.append(f"    {rel}\n", style="dim")
             if len(pv.artifacts) > 8:
                 lines.append(f"    … and {len(pv.artifacts) - 8} more\n", style="dim")
@@ -819,10 +933,14 @@ class ScopeApp(App):
         tab = (event.data_table.id or "").removesuffix("-table")
         key = event.row_key.value
         item = self.details.get(tab, {}).get(key)
-        if item is not None:
-            text = site_detail(item) if isinstance(item, SiteRow) else alert_detail(item, self.model)
-            targets = (site_targets(item) if isinstance(item, SiteRow)
-                       else self.purgeable.get(tab, {}).get(key, []))
+        if isinstance(item, SiteRow):
+            header = site_header(item)
+            offer = self._purge_offer(site_targets(item), header, hint=False)
+            self.push_screen(SiteDetail(item, self.targets.get(tab, {}).get(key, ("", "")),
+                                        offer, {t: self.purge_check(t) for t in offer}, header))
+        elif item is not None:
+            text = alert_detail(item, self.model)
+            targets = self.purgeable.get(tab, {}).get(key, [])
             offer = self._purge_offer(targets, text)
             self.push_screen(Detail(text, self.targets.get(tab, {}).get(key, ("", "")), offer))
 
@@ -831,21 +949,26 @@ class ScopeApp(App):
     def purge_check(self, t: Target) -> Plan | str:
         """A Plan to purge `t`, or why not (cached: it checks ownership on disk)."""
         if t not in self._purge_checked:
-            self._purge_checked[t] = purge_mod.check(t, self.fetter_version, self.fetter_binary,
-                                                     self.fetter_args)
+            self._purge_checked[t] = purge_mod.check(
+                t, self.fetter_version, self.fetter_binary, self.fetter_args,
+                stream_user=self.model.system.get("username"))
         return self._purge_checked[t]
 
     def _purge_mark(self, targets: list[Target]) -> str:
         return PURGE_MARK if any(isinstance(self.purge_check(t), Plan) for t in targets) else ""
 
-    def _purge_offer(self, targets: list[Target], text: Text) -> list[Target]:
+    def _purge_offer(self, targets: list[Target], text: Text, hint: bool = True) -> list[Target]:
         """The targets a detail screen offers to purge; when none can be, say why in `text`."""
         if not targets:
             return []
         if any(isinstance(self.purge_check(t), Plan) for t in targets):
-            text.append("\n\nx purges it (fetter's purge-pattern; you confirm first)", style="dim")
+            if hint:
+                text.append("\n\nx purges it (fetter's purge-pattern; you confirm first)",
+                            style="dim")
             return targets
-        text.append(f"\n\nCannot purge: {self.purge_check(targets[0])}", style="dim")
+        reasons = list(dict.fromkeys(str(self.purge_check(t)) for t in targets))
+        text.append("\n\nCannot purge: " + "; ".join(reasons[:3])
+                    + (f" (+{len(reasons) - 3} more)" if len(reasons) > 3 else ""), style="dim")
         return []
 
     def _selected_key(self, tab: str) -> str | None:
@@ -866,20 +989,28 @@ class ScopeApp(App):
         key = self._selected_key(tab)
         self.open_purge(self.purgeable.get(tab, {}).get(key, []) if key else [])
 
-    def open_purge(self, targets: list[Target]) -> None:
+    def open_purge(self, targets: list[Target],
+                   then: Callable[[list | None], None] | None = None) -> None:
         if not targets:
             self.notify("nothing to purge on this row: not an installed package", severity="warning")
             return
         items = [(t, self.purge_check(t)) for t in targets]
         if not any(isinstance(p, Plan) for _, p in items):
-            self.notify(f"cannot purge: {items[0][1]}", severity="warning", timeout=8)
+            reasons = list(dict.fromkeys(str(p) for _, p in items))
+            self.notify("cannot purge: " + "; ".join(reasons[:3]), severity="warning", timeout=8)
             return
-        self.push_screen(PurgeScreen(items), self._purged)
+        def done(results: list[tuple[Target, purge_mod.Result]] | None) -> None:
+            self._purged(results)
+            if then is not None:
+                then(results)
+
+        self.push_screen(PurgeScreen(items), done)
 
     def record_purge(self, t: Target, plan: Plan, r: purge_mod.Result) -> None:
         """Log a purge as a fetter-scope entry: in events/ (and so the Log tab and the digest)."""
         extra = {"error": r.error} if r.error else {}
-        p = own("purge", ecosystem=t.ecosystem, package=t.pattern, site=t.site,
+        p = own("purge", ecosystem=t.ecosystem, package=t.pattern, name=t.name,
+                version=t.version, site=t.site,
                 command=plan.purge_cmd, removed=r.removed, failed=r.failed,
                 errors=r.errors[:5], **extra)
         if self.runtime is not None:
@@ -1092,6 +1223,8 @@ class ScopeApp(App):
     # views --------------------------------------------------------------------------
 
     def refresh_views(self, force: bool = False) -> None:
+        if not self.query("#header"):
+            return      # the refresh timer can tick while the app shuts down, its widgets gone
         self.update_header()
         tab = self.active_tab
         drawn_from = (self.model.version, self._digest_at)

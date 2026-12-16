@@ -195,6 +195,6 @@ async def test_sites_tab_and_detail():
         await show(pilot, "escape")
         app.query_one("#sites-table", DataTable).move_cursor(row=0)
         await show(pilot, "enter")
-        detail = str(app.screen.query_one("#detail", Static).render())
+        detail = "\n".join(str(w.render()) for w in app.screen.query(Static))
         assert "/proj/node_modules" in detail and "GHSA-hi" in detail and "max 9.8, median 6.9" in detail
         assert detail.index("GHSA-hi") < detail.index("GHSA-lo")

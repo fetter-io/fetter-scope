@@ -5,7 +5,7 @@ from textual.widgets import Button, Static
 
 from fetter_scope.events import parse_line
 from fetter_scope.model import Model
-from fetter_scope.tui import Detail, PurgeScreen, ScopeApp
+from fetter_scope.tui import Detail, PurgeScreen, ScopeApp, SiteDetail
 from tests.test_digest import T0, report, vuln
 from tests.test_purge import fake_fetter, make_venv
 from tests.test_tui import SIZE, rows, show, until
@@ -149,3 +149,58 @@ async def test_detail_and_site_detail_offer_purge(tmp_path):
         await pilot.click("#detail-purge")
         await until(pilot, lambda: isinstance(app.screen, PurgeScreen))
         assert len(app.screen.plans) == 1
+
+
+async def test_site_detail_has_a_purge_button_per_package(tmp_path):
+    site = make_venv(tmp_path, packages=(("six", "1.16.0"), ("attrs", "21.0")))
+    vulns = []
+    for name, version, score in (("six", "1.16.0", 9.8), ("attrs", "21.0", 5.0)):
+        v = vuln(f"PYSEC-{name}", key=name, version=version, score=score)
+        v["package"]["ecosystem"] = "python"
+        v["sites"] = [str(site)]
+        v["url"] = f"https://osv.dev/PYSEC-{name}"
+        vulns.append(v)
+    m = Model(attached=True)
+    m.add(parse_line(json.dumps(report(10, status="alert", new_vulns=vulns))))
+    app = ScopeApp(m, fetter_version="5.1.0", fetter_binary=fake_fetter(tmp_path),
+                   now=lambda: T0 + 100)
+    app.notify = lambda message, **k: None
+    async with app.run_test(size=SIZE) as pilot:
+        await show(pilot, "6")
+        idx = next(i for i, r in enumerate(rows(app, "sites")) if "site-packages" in r[8])
+        assert rows(app, "sites")[idx][2] == "2"
+        app.query_one("#sites-table").move_cursor(row=idx)
+        await show(pilot, "enter")
+        detail = app.screen
+        assert isinstance(detail, SiteDetail)
+        assert str(detail.query_one("#detail-purge", Button).label) == "Purge many…"
+        assert [t.name for t in detail.buttons.values()] == ["six", "attrs"]   # highest CVSS first
+        # the URL is underlined under its text only, not its indent
+        texts = [w.render() for w in detail.query(".pkg-vulns")]
+        url = next(t for t in texts if "PYSEC-six" in str(t))
+        start = str(url).index("https://")
+        assert all(s.start >= start for s in url.spans if "underline" in str(s.style))
+        # purge many lists every package, none chosen yet
+        await pilot.click("#detail-purge")
+        await until(pilot, lambda: isinstance(app.screen, PurgeScreen))
+        assert len(app.screen.plans) == 2 and app.screen.selected() == []
+        await show(pilot, "escape")
+        await until(pilot, lambda: app.screen is detail)
+        # one package's button: only it, preselected; the detail stays open and marks it
+        bid = next(b for b, t in detail.buttons.items() if t.name == "attrs")
+        await pilot.click(f"#{bid}")
+        await until(pilot, lambda: isinstance(app.screen, PurgeScreen))
+        assert [t.name for t, _ in app.screen.plans] == ["attrs"]
+        go = app.screen.query_one("#purge-go", Button)
+        await until(pilot, lambda: not go.disabled)
+        await pilot.click("#purge-go")
+        await until(pilot, lambda: app.screen is detail)
+        b = detail.query_one(f"#{bid}", Button)
+        assert b.disabled and str(b.label) == "Purged"
+        assert str(detail.query_one("#detail-purge", Button).label) == "Purge many…"
+        assert not (site / "attrs-21.0.dist-info").exists() and (site / "six-1.16.0.dist-info").exists()
+        # the Sites tab drops it at once, without waiting for fetter's next report
+        await show(pilot, "escape")
+        await until(pilot, lambda: [r[2] for r in rows(app, "sites") if "site-packages" in r[8]] == ["1"])
+        await show(pilot, "enter")
+        assert [t.name for t in app.screen.buttons.values()] == ["six"]

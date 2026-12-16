@@ -500,9 +500,10 @@ class Runtime:
             self.out(log_line(p))
         if self.tap is not None:
             self.tap(p)
-        if self.inventory is not None and not p.own and p.kind in ("start", "report"):
+        if self.inventory is not None and (p.kind == "purge" if p.own else
+                                           p.kind in ("start", "report")):
             self.inventory.apply(p.event)          # a no-op when the TUI's model already did
-            if p.kind == "report":
+            if p.kind in ("report", "purge"):
                 try:
                     self.inventory.save(self.store.home.sites)
                 except OSError as e:

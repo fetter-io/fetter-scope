@@ -124,7 +124,9 @@ is retried with backoff and the period does not advance, so nothing is dropped. 
 check` verifies the credentials without sending.
 
 **Purge.** `x` on a row marked `⌫` (Alerts, Vulnerabilities, Changes), or the Purge… button
-in a row's or a site's detail, removes that package with fetter's `purge-pattern`.
+in a row's detail, removes that package with fetter's `purge-pattern`. A site's detail (Enter on
+Sites) groups its findings by package, with a Purge button on each package and Purge many… at the
+top for several at once.
 - **Scope:** it is limited to the one site you choose, and to a virtual environment you own (fetter
   purges Python packages only so far).
 - **Preview:** a dialog lists exactly the files fetter would delete. Purge stays disabled if the

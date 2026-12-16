@@ -310,3 +310,14 @@ async def test_runtime_saves_open_vulns_per_report(home):
     assert await asyncio.wait_for(task, 10) == 0
     saved = Inventory.load(home.sites)
     assert len(saved.vulns) == len(h.inventory.vulns) > 0 and saved.through is not None
+
+
+def test_runtime_saves_the_inventory_after_a_purge(home):
+    from fetter_scope.events import own
+    from fetter_scope.sites import Inventory
+    inv = Inventory(vulns={"k": {"package": {"ecosystem": "python", "key": "six", "version": "1.0"},
+                                 "id": "A", "sites": ["/v/site"]}})
+    h = Runtime(cmd(), Store(home), timing=FAST, inventory=inv)
+    h.sink(own("purge", ecosystem="python", package="six-1.0", name="six", version="1.0",
+               site="/v/site", removed=4, failed=0))
+    assert not inv.vulns and not Inventory.load(home.sites).vulns and home.sites.exists()

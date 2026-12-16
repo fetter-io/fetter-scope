@@ -20,6 +20,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 PREVIEW_DELIMITER = "\t"
+# fetter displays paths under the home of the user running it as `~/…` (`PathShared` Display),
+# in its event stream and in `unpack-files` output alike; events name that user (`system.username`)
 TIMEOUT = 120.0                     # seconds for a preview or a purge
 
 
@@ -57,6 +59,19 @@ def python_scope(site: Path) -> Scope | str:
 PURGEABLE: dict[str, Support] = {
     "python": Support((5, 0, 0), python_scope),
 }
+
+
+def current_user() -> str:
+    try:
+        import pwd
+        return pwd.getpwuid(os.geteuid()).pw_name
+    except (ImportError, KeyError):
+        return os.environ.get("USER") or os.environ.get("USERNAME") or ""
+
+
+def local(path: str) -> str:
+    """A path as fetter displays it (`~/…` under its user's home), made absolute for this user."""
+    return os.path.realpath(os.path.expanduser(path)) if path else path
 
 
 def version_tuple(v: str) -> tuple[int, ...]:
@@ -100,15 +115,20 @@ def scoped_args(binary: Path | str, args: list[str] | tuple[str, ...], ecosystem
 
 
 def check(target: Target, fetter_version: str, binary: Path | str | None,
-          args: list[str] | tuple[str, ...] = (), uid: int | None = None) -> Plan | str:
-    """A Plan to purge `target`, or the reason it cannot be purged."""
+          args: list[str] | tuple[str, ...] = (), uid: int | None = None,
+          stream_user: str | None = None) -> Plan | str:
+    """A Plan to purge `target`, or the reason it cannot be purged. `stream_user` is the user
+    whose fetter reported the site: a `~/…` site is under that user's home, so it is only
+    resolved when that is the user running fetter-scope."""
     support = PURGEABLE.get(target.ecosystem)
     can = supported(fetter_version)
     if support is None or target.ecosystem not in can:
         if support is not None:
             need = ".".join(map(str, support.since))
             return f"{target.ecosystem} needs fetter {need} or later (this is {fetter_version or '?'})"
-        return (f"fetter {fetter_version or '?'} purges {', '.join(can) or 'nothing'} only, "
+        if not can:
+            return f"fetter {fetter_version or '(version unknown)'} cannot purge packages"
+        return (f"fetter {fetter_version} purges {', '.join(can)} only, "
                 f"not {target.ecosystem or 'this'}")
     if binary is None:
         return "no fetter binary (see `fetter-scope check`)"
@@ -116,7 +136,10 @@ def check(target: Target, fetter_version: str, binary: Path | str | None,
         return "no installed version (the package was removed)"
     if not target.site:
         return "the site is not known (recorded by a fetter before 5.1.0)"
-    scope = support.scope(Path(target.site))
+    if target.site.startswith("~") and stream_user and stream_user != current_user():
+        return (f"{target.site} is under {stream_user}'s home (reported by their fetter), "
+                f"not {current_user()}'s")
+    scope = support.scope(Path(local(target.site)))
     if isinstance(scope, str):
         return scope
     uid = os.geteuid() if uid is None else uid
@@ -149,8 +172,8 @@ class Preview:
             return self.error
         if not self.artifacts:
             return f"nothing to remove: {target.pattern} has no installed files there"
-        want = os.path.realpath(target.site)
-        other = sorted(s for s in self.sites if os.path.realpath(s) != want)
+        want = local(target.site)
+        other = sorted(s for s in self.sites if local(s) != want)
         if other:
             return f"would also remove from {', '.join(other)}; not purged"
         if self.packages - {target.pattern}:

@@ -178,6 +178,8 @@ class Model:
         if isinstance(e.get("system"), dict):
             self.system = e["system"]
         if p.own:
+            if p.kind == "purge":
+                self.inventory.apply(e)       # off the Sites tab now, not at the next report
             if self.attached:
                 return
             match p.kind:

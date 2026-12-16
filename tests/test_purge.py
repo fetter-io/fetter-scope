@@ -176,3 +176,28 @@ async def test_failed_removals_are_reported(tmp_path, monkeypatch):
 async def test_run_reports_a_missing_binary(tmp_path):
     code, _, err = await purge.run([str(tmp_path / "nope")])
     assert code is None and "cannot run" in err
+
+
+# fetter displays sites under its user's home as ~/… --------------------------------------
+
+def test_tilde_sites_resolve_for_the_stream_user(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    make_venv(tmp_path, ".env311")
+    t = Target("python", "six", "1.16.0", "~/.env311/lib/python3.12/site-packages")
+    me = purge.current_user()
+    plan = check(t, "5.1.0", "/bin/fetter", stream_user=me)
+    assert isinstance(plan, Plan) and plan.scope.origin == tmp_path / ".env311"
+    assert "--origin" in plan.purge_cmd and str(tmp_path / ".env311") in plan.purge_cmd
+    assert isinstance(check(t, "5.1.0", "/bin/fetter"), Plan)            # user not known
+    assert check(t, "5.1.0", "/bin/fetter", stream_user=me + "-other") == (
+        f"~/.env311/lib/python3.12/site-packages is under {me}-other's home (reported by "
+        f"their fetter), not {me}'s")
+
+
+def test_preview_matches_tilde_and_absolute_forms(tmp_path, monkeypatch):
+    """fetter prints the site as ~/… but artifacts as absolute paths."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    site = make_venv(tmp_path, ".env311")
+    pv = parse_preview(f"python\tsix-1.16.0\t~/.env311/lib/python3.12/site-packages\ttrue\t{site}/six.py\n")
+    assert pv.refusal(Target("python", "six", "1.16.0", str(site))) is None
+    assert pv.refusal(Target("python", "six", "1.16.0", "~/.env311/lib/python3.12/site-packages")) is None

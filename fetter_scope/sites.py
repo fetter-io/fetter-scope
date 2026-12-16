@@ -3,7 +3,8 @@
 fetter reports a vulnerability once, as new, and again only when it is resolved (rolling
 baseline), so the open set is new minus resolved over every report, not one digest period. The
 `Inventory` folds `start` and `report` events into that set, plus the sites known from report
-changes, and is saved as `sites.json` in the home so it outlives `events/` retention.
+changes (a package removed or replaced at a site takes its findings off that site; fetter only
+resolves a finding once no site has it) and fetter-scope's own successful `purge` entries, and is saved as `sites.json` in the home so it outlives `events/` retention.
 
 Folding is idempotent: a report at or before `through` (the last report applied) is skipped, so
 the saved inventory can be topped up from stored events, and the TUI and the runtime can share one.
@@ -39,6 +40,11 @@ def vuln_key(v: dict) -> str:
                                       pkg.get("version", ""), v.get("id", "")))
 
 
+def _same(a: dict | None, b: dict | None) -> bool:
+    """Whether two package records name the same version."""
+    return str((a or {}).get("version", "")) == str((b or {}).get("version", ""))
+
+
 def site_key(ecosystem: str, path: str) -> str:
     return f"{ecosystem}\0{path}"
 
@@ -57,9 +63,12 @@ class Inventory:
     # folding ----------------------------------------------------------------------
 
     def apply(self, e: dict | None) -> bool:
-        """Fold one fetter event; returns whether it changed anything."""
-        if not isinstance(e, dict) or e.get("source") == "fetter-scope":
+        """Fold one fetter event, or fetter-scope's own `purge`; returns whether it changed
+        anything."""
+        if not isinstance(e, dict):
             return False
+        if e.get("source") == "fetter-scope":
+            return self._purged(e) if e.get("event") == "purge" else False
         if e.get("event") == "start":
             b = e.get("baseline")
             self.baseline = b if isinstance(b, str) and b else "rolling"
@@ -89,6 +98,38 @@ class Inventory:
                 self.vulns.pop(vuln_key(v), None)
         return True
 
+    def drop(self, ecosystem: str, pkg: dict | None, site: str) -> bool:
+        """A package version no longer at `site`: its findings no longer name that site, and a
+        finding naming no other site is closed. Findings recorded without sites (fetter 5.0.0)
+        are left alone. Returns whether anything changed."""
+        pkg = pkg or {}
+        key, version = pkg.get("key", pkg.get("name", "")), str(pkg.get("version", ""))
+        if not site or not key or not version:
+            return False
+        changed = False
+        for k, v in list(self.vulns.items()):
+            p = v.get("package") or {}
+            sites = v.get("sites") or []
+            if (p.get("ecosystem", "") != ecosystem or p.get("key", p.get("name", "")) != key
+                    or str(p.get("version", "")) != version or site not in sites):
+                continue
+            rest = [s for s in sites if s != site]
+            if rest:
+                self.vulns[k] = {**v, "sites": rest}
+            else:
+                del self.vulns[k]
+            changed = True
+        return changed
+
+    def _purged(self, e: dict) -> bool:
+        """A purge that removed files and failed none takes the package off its site at once;
+        the report fetter-scope then requests (or the service's next one) says the same."""
+        if e.get("error") or e.get("failed") or not e.get("removed"):
+            return False
+        return self.drop(e.get("ecosystem", ""), {"key": e.get("name", ""),
+                                                  "version": e.get("version", "")},
+                         e.get("site", ""))
+
     def _changes(self, ch: dict, t: float) -> None:
         def touch(eco: str, path: str) -> None:
             if path:
@@ -97,6 +138,11 @@ class Inventory:
                 s["changed"] = t
         for c in ch.get("packages") or []:
             touch(c.get("ecosystem", ""), c.get("site", ""))
+            # the version it had is gone from the site (removed, or replaced by another)
+            if c.get("change") in ("removed", "upgraded", "downgraded", "changed"):
+                frm = c.get("from") or {}
+                if not (c.get("change") == "changed" and _same(frm, c.get("to"))):
+                    self.drop(c.get("ecosystem", ""), frm, c.get("site", ""))
         for c in ch.get("hooks") or []:
             touch(c.get("ecosystem", ""), c.get("site", ""))
         for c in ch.get("sites") or []:
