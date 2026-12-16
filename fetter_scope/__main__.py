@@ -1,7 +1,7 @@
 """fetter-scope CLI.
 
     fetter-scope [tui]                 the terminal app (default)
-    fetter-scope run [--headless]      supervisor, store and mail without the TUI
+    fetter-scope run                   supervisor, store and mail without the TUI (a service)
     fetter-scope attach FILE           follow a stream fetter writes itself
     fetter-scope digest [--send|--preview]
     fetter-scope check                 validate configuration, fetter and mail; print what would run
@@ -124,8 +124,7 @@ def cmd_tui(args: argparse.Namespace) -> int:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
-    if not args.headless:
-        return cmd_tui(args)
+    """fetter, the event log and mail without the TUI, one line per event: for a service."""
     loaded = _load_runnable(args)
     if loaded is None:
         return 1
@@ -236,9 +235,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("tui", parents=[common], help="the terminal app, running fetter (default)")
     p.set_defaults(func=cmd_tui)
-    p = sub.add_parser("run", parents=[common], help="run fetter and the event log (and mail)")
-    p.add_argument("--headless", action="store_true",
-                   help="without the TUI, printing one line per event (for a service)")
+    p = sub.add_parser("run", parents=[common],
+                       help="run fetter, the event log and mail without the TUI, printing one line "
+                            "per event (for a service)")
     p.set_defaults(func=cmd_run)
     p = sub.add_parser("attach", parents=[common],
                        help="follow a stream fetter writes itself (`monitor-diff json -o FILE`), "

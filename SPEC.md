@@ -47,7 +47,7 @@ This document is preliminary: it fixes the scope and the contract with fetter, a
 
 | Concern | Where |
 |---|---|
-| CLI: `tui`, `run [--headless]`, `attach`, `digest`, `check`, `install-fetter` | `fetter_scope/__main__.py` |
+| CLI: `tui`, `run`, `attach`, `digest`, `check`, `install-fetter` | `fetter_scope/__main__.py` |
 | fetter binary: resolve, version check, install (cargo, else PyPI wheel) | `fetter_scope/fetter_bin.py` |
 | Event parsing, schema 1 TypedDicts, one-line summaries | `fetter_scope/events.py` |
 | Launch, restart, control channel, attach; `Runtime` (store, mail, inventory per entry) | `fetter_scope/supervisor.py` |
@@ -240,12 +240,12 @@ Folding is pure: event dicts in, a JSON-serializable digest dict out (stored wit
 
 Column headers sort, as in assistant-bom: ascending, then descending, then the original order; numbers numerically and empty cells last. Vulnerabilities starts by CVSS, highest first. While `s`, `r` or `m` waits on fetter or the mail service, the header says so ("rescanning…", "reporting…", "sending digest…"); the UI stays responsive.
 
-**Headless:** `fetter-scope run --headless` runs the same supervisor, storage and mail scheduler without the TUI, for a launchd or systemd service (`examples/`; setup in the README). SIGTERM stops fetter as `q` does (`stop`, then terminate after 30 s), so a service allows 45 s and signals only fetter-scope (`KillMode=mixed`). Exit 1 after the three-exit stop is retried by the service manager after 10 minutes, not at once.
+**Headless:** `fetter-scope run` runs the same supervisor, storage and mail scheduler without the TUI, for a launchd or systemd service (`examples/`; setup in the README). SIGTERM stops fetter as `q` does (`stop`, then terminate after 30 s), so a service allows 45 s and signals only fetter-scope (`KillMode=mixed`). Exit 1 after the three-exit stop is retried by the service manager after 10 minutes, not at once.
   - **systemd** (`examples/systemd/fetter-scope.service`): a system service with a `DynamicUser`, and only `CAP_DAC_READ_SEARCH` (for `--all-users`).
     - Files: `/opt/fetter-scope` holds the install; `/etc/fetter-scope/config.toml` the configuration; `/var/lib/fetter-scope` the home, with fetter's `--cache-directory` (its rolling baseline) in `fetter/`. Mail secrets come as the `dotenv` credential.
     - Execution is allowed only in `/opt/fetter-scope`, `/usr/bin`, `/usr/local/bin` and the libraries, because fetter runs the interpreters it discovers and the capability is passed on to them. Trusted users' homes can be allowed by a drop-in.
     - The rest is the standard hardening: read-only system and homes, hidden secrets, syscall filter, no W+X memory, outbound network only.
-  - **launchd** (`examples/launchd/io.fetter.fetter-scope.plist`): a per-user LaunchAgent with the usual `~/.fetter-scope`. It restarts on failure (throttled to 10 minutes), runs at background priority with umask 0077, and has a 45 s exit timeout. The TUI can then `attach` to the stored stream to view it. `fetter-scope`, `tui` and `run` without `--headless` open the TUI running fetter; it first replays the pending period from `events/`, so the tabs are not empty at start.
+  - **launchd** (`examples/launchd/io.fetter.fetter-scope.plist`): a per-user LaunchAgent with the usual `~/.fetter-scope`. It restarts on failure (throttled to 10 minutes), runs at background priority with umask 0077, and has a 45 s exit timeout. The TUI can then `attach` to the stored stream to view it. `fetter-scope` and `tui` open the TUI running fetter; it first replays the pending period from `events/`, so the tabs are not empty at start.
 
 ## Purge
 
@@ -317,7 +317,7 @@ A separate repository, `fetter-scope`. It is a sibling of `fetter-rs`, not part 
 ```
 pyproject.toml          uv_build backend; textual, python-dotenv; dev: pytest, pytest-asyncio
 fetter_scope/
-  __main__.py           CLI: (default) tui, run [--headless], attach FILE, digest [--preview|--html|--json|--send], check, install-fetter
+  __main__.py           CLI: (default) tui, run (headless), attach FILE, digest [--preview|--html|--json|--send], check, install-fetter
   home.py               the ~/.fetter-scope directory and its paths
   fetter_bin.py         resolve, version-check and install fetter-scope's own fetter binary
   config.py             config.toml + .env → frozen dataclasses

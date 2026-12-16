@@ -39,8 +39,8 @@ mail/              each digest and alert sent (JSON, HTML, text)
 
 | Command | |
 |---|---|
-| `fetter-scope` (or `tui`, `run`) | the terminal app, running fetter; it first replays the pending digest period from `events/` |
-| `fetter-scope run --headless` | the same without the TUI, one line per event: for a service |
+| `fetter-scope` (or `tui`) | the terminal app, running fetter; it first replays the pending digest period from `events/` |
+| `fetter-scope run` | the same without the TUI, one line per event: for a service |
 | `fetter-scope attach FILE` | follow a stream read-only: a `monitor-diff json -o FILE` written by fetter, or a fetter-scope `events/` directory (e.g. a service's). `--print` prints lines instead of the TUI |
 | `fetter-scope digest` | print the pending digest; `--html` opens it in a browser, `--json` prints the folded digest, `--send` mails it now |
 | `fetter-scope check [--offline]` | validate the configuration, the fetter binary and the mail credentials (without sending) |
@@ -136,7 +136,7 @@ top for several at once.
 
 ## Running as a service
 
-`run --headless` runs fetter, the event log and the mail scheduler without a terminal. Its
+`run` runs fetter, the event log and the mail scheduler without a terminal. Its
 SIGTERM handling writes `stop` to fetter and waits up to 30 s for a scan in progress, so a
 service manager should allow about 45 s before killing it. View a running service with
 `fetter-scope attach <home>/events` (read-only: no rescan or report keys).

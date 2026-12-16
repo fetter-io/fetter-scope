@@ -44,18 +44,18 @@ def test_check_old_configured_binary(home, tmp_path, capsys):
 def test_run_refuses_config_errors(home, capsys):
     fake_fetter(home.fetter)
     home.config.write_text("[fetter]\nperiod = 0\n")
-    assert main(["run", "--headless", "--home", str(home.root)]) == 1
+    assert main(["run", "--home", str(home.root)]) == 1
     assert "has errors" in capsys.readouterr().err
 
 
 def test_run_refuses_old_fetter(home, capsys):
     fake_fetter(home.fetter, "4.0.0")
-    assert main(["run", "--headless", "--home", str(home.root)]) == 1
+    assert main(["run", "--home", str(home.root)]) == 1
     assert "requires 5.1.0" in capsys.readouterr().err
 
 
 def test_run_refuses_missing_fetter(home, capsys):
-    assert main(["run", "--headless", "--home", str(home.root)]) == 1
+    assert main(["run", "--home", str(home.root)]) == 1
     assert "install-fetter" in capsys.readouterr().err
 
 
@@ -120,5 +120,5 @@ def test_digest_nothing(home, capsys):
 
 def test_tui_refuses_missing_fetter(home, capsys):
     assert main(["--home", str(home.root)]) == 1
-    assert main(["run", "--home", str(home.root)]) == 1
+    assert main(["tui", "--home", str(home.root)]) == 1
     assert "install-fetter" in capsys.readouterr().err

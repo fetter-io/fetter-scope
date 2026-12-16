@@ -1,6 +1,6 @@
 # /etc/systemd/system/fetter-scope.service
 #
-# fetter-scope as a locked-down system service: `run --headless` (fetter, the event log, mail),
+# fetter-scope as a locked-down system service: `run` (fetter, the event log, mail),
 # scanning every user's home read-only. See README.md, "Running as a service".
 #
 #   /opt/fetter-scope/                 the install (venv, managed Python, bin/fetter); root-owned
@@ -19,7 +19,7 @@ After=network-online.target
 
 [Service]
 Type=exec
-ExecStart=/opt/fetter-scope/bin/fetter-scope --home /var/lib/fetter-scope --config /etc/fetter-scope/config.toml run --headless
+ExecStart=/opt/fetter-scope/bin/fetter-scope --home /var/lib/fetter-scope --config /etc/fetter-scope/config.toml run
 
 # A transient user with no login, home or files outside the state directory.
 DynamicUser=yes
