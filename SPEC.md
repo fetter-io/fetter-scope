@@ -20,13 +20,12 @@ This document is preliminary: it fixes the scope and the contract with fetter, a
 
 ## Picking this up
 
-*Last updated 2026-12-17, after fetter 5.5.0 and purge in every ecosystem. Update this section at the end of every session; Milestones is the source of truth for progress.*
+*Last updated 2026-12-17, after milestone 10 (fetter 5.5.0, purge in every ecosystem, the PyPI install). Update this section at the end of every session; Milestones is the source of truth for progress.*
 
 ### Where we are
 
-- **All milestones (1–8) are done.** Milestones 5, 6 and 8 were committed in `d4da057`.
-- **Uncommitted**: fetter 5.5.0 (pinned and required) and purge in every ecosystem that installs files (`purge.PURGEABLE` scopers, 5.5.0 output parsing, the shared-cache warning, `skipped`/`notes` in the `purge` entry; see Purge); check `git status`. The maintainer commits.
-- **Service tested** 2026-11-16 in a Debian trixie container (systemd 257, Docker Desktop, aarch64) with fetter 5.1.0 built by cargo. These were confirmed:
+- **All milestones (1–10) are done and committed.** Milestones 5, 6 and 8 in `d4da057`; 9 (purge) in `3a54059` and `b622ad9`; 10 in `9f49be6`: fetter 5.5.0 pinned and required, purge in every ecosystem that installs files (`purge.PURGEABLE` scopers, 5.5.0 output parsing, the shared-cache warning, `skipped`/`notes` in the `purge` entry; see Purge), and `install-fetter --method pypi` as the wheel's package plus a console-script launcher (see Contract with fetter). The maintainer commits; check `git status`.
+- **Service tested** 2026-11-16 in a Debian trixie container (systemd 257, Docker Desktop, aarch64) with fetter 5.1.0 built by cargo; **not yet retested with 5.5.0** (see Next). These were confirmed:
   - the `--all-users` scan of another user's 0700 home;
   - the credential (token not in the environment);
   - `systemctl stop` (fetter-scope sends `stop`, fetter exits 3, which is a clean stop);
@@ -39,9 +38,10 @@ This document is preliminary: it fixes the scope and the contract with fetter, a
   - fetter does not create its `--cache-directory` (now made by `StateDirectory=`);
   - fetter runs the interpreters it discovers (see Open questions);
   - `ExecPaths=/home` is overridden by `ProtectHome=`'s mount, but paths below `/home` work.
-- **Verified 2026-12-17** with fetter 5.5.0 built by cargo, on throwaway sites: a venv's six 1.16.0 and an npm project's left-pad 1.3.0 were each previewed (only their own site), purged (`Result.ok`; npm's note captured), and gone from a second preview; a `package-lock.json` site was refused.
+- **Verified 2026-12-17** with fetter 5.5.0, built by cargo and installed from PyPI (each into a scratch home), on throwaway sites: a venv's six 1.16.0 and an npm project's left-pad 1.3.0 were each previewed (only their own site), purged (`Result.ok`; npm's note captured), and gone from a second preview; a `package-lock.json` site was refused.
 - **fetter**: requires and installs 5.5.0 (`FETTER_VERSION`, `MIN_VERSION` in `fetter_bin.py`), on crates.io and PyPI (wheels for every platform, cp310 to cp315). `install-fetter --method pypi` installs the wheel's package and a console-script launcher (see Contract with fetter); verified 2026-12-17 with the cp315 macOS arm64 wheel, which purged the same throwaway sites as the cargo build. 5.5.0 is required for its purge (every ecosystem, a new log and summary, a failure exit code); the event stream is unchanged since 5.1.0.
-- **Health**: `uv run pytest` reports 314 passed (≈50 s; no test runs a real fetter, sends mail or uses the network). `ruff check` (0.17.5, with no `[tool.ruff]` in `pyproject.toml`, so the rule set depends on the machine) reports 54 findings, mostly import order, quoted annotations and unused `noqa`, plus 4 `ASYNC230` (a blocking `open` in async code) worth a look.
+- **Not yet done with 5.5.0 on this machine:** `~/.fetter-scope/bin/fetter` is still 5.1.0, so fetter-scope refuses to start until `fetter-scope install-fetter` upgrades it (left to the maintainer: a running fetter-scope uses it). The TUI has not been run on a live 5.5.0 scan, which would use fetter's real cache and baseline. Whether 5.5.0 reuses the 5.1.0 rolling baseline is unconfirmed: the file is keyed by an origins hash, and site discovery changed in 5.3.0 (primary sites); if the hash changed, the first report re-establishes the baseline and lists every existing vulnerability again (folded idempotently into `sites.json`).
+- **Health**: `uv run pytest` reports 328 passed (≈50 s; no test runs a real fetter, sends mail or uses the network). `ruff check` (0.17.5, with no `[tool.ruff]` in `pyproject.toml`, so the rule set depends on the machine) reports 54 findings, mostly import order, quoted annotations and unused `noqa`, plus 4 `ASYNC230` (a blocking `open` in async code) worth a look.
 - **Verified on this machine** (full home scan, 7,336 packages): the Sites tab lists 102 sites with open vulnerabilities from 3,556 findings, 3,540 with sites. That needed fetter's 5.0.0 rolling baseline removed so the next report re-established it (see Displays, Sites); the old file is kept as `~/.cache/io.fetter/monitor_diff_v1_<hash>.json.bak-2026-11-16` and can be deleted. An OSV 503 during one report was handled as designed (no change to the open set; fetter kept its baseline's vulnerabilities).
 
 ### Code map
@@ -55,17 +55,20 @@ This document is preliminary: it fixes the scope and the contract with fetter, a
 | `events/`, `state.json`, retention | `fetter_scope/store.py`; paths in `fetter_scope/home.py` |
 | Digest folding (pure) / HTML and text / delivery / schedule | `fetter_scope/{digest,render,delivery,scheduler}.py` |
 | Open vulnerabilities per site (`Inventory`, `sites.json`, `site_rows`) | `fetter_scope/sites.py` |
+| Purge: ecosystem registry and scopers (`PURGEABLE`), eligibility (`check`), preview, 5.5.0 log and summary parsing | `fetter_scope/purge.py`; the dialog is `PurgeScreen` in `tui.py` |
 | TUI model (no Textual) / Textual app, tabs, details, keys | `fetter_scope/model.py` / `fetter_scope/tui.py` |
-| Fake fetter for supervisor and TUI tests; recorded streams | `tests/fake_fetter.py`; `tests/fixtures/streams/` |
+| Fake fetter for supervisor and TUI tests; fake 5.5.0 purge (python, npm, go layouts); recorded streams | `tests/fake_fetter.py`; `tests/fake_purge.py`; `tests/fixtures/streams/` |
 
 ### Next
 
-1. **fetter: interpreters run by a privileged scan** (Open questions): the systemd unit forbids executing anything under homes, so venvs whose interpreter lives in a home are not scanned. A fetter change (site-packages from `pyvenv.cfg` and the layout without running the interpreter, or no inherited capabilities for what it runs) would lift that. It affects fetter-agent's unit too, which allows the execution.
-2. **Lint**: add `[tool.ruff]` to `pyproject.toml` and clear its findings; check the `ASYNC230` ones in the supervisor and attach code.
-3. **fetter: sites of hook-derived packages** (fetter SPEC, Known issues): `diff_report::package_sites` should fall back to the pre-commit config a derived package (e.g. `black` from `psf/black`) was mapped from; 16 findings here lack sites because of it. A fetter patch release; fetter-scope then only bumps `FETTER_VERSION`.
-4. **Re-record the fixture streams** with fetter 5.5.0 (`tests/fixtures/streams/`, recorded under 5.0.0), so the fixtures carry `sites` and the TUI tests exercise them from real output rather than hand-built reports.
-5. **Purge outside a venv and in Xcode projects** needs a `--site` scope in fetter (see Open questions).
-6. **Open questions** below, notably transient changes between reports, net classification after folding, report acknowledgement, and control in attach mode.
+1. **Upgrade and check this machine on 5.5.0**: `fetter-scope install-fetter`, then a TUI session on a live scan; note whether the first report re-established the baseline (see Where we are), and purge one real package from a throwaway project through the TUI.
+2. **Retest the service with 5.5.0**, both install methods. With PyPI, `bin/fetter` is a `#!/opt/fetter-scope/bin/python` launcher loading `fetter-lib/fetter/*.so`: confirm the unit's exec and read-only paths allow that, and that the stale-process check and the three-exit stop still hold with fetter running inside Python.
+3. **fetter: interpreters run by a privileged scan** (Open questions): the systemd unit forbids executing anything under homes, so venvs whose interpreter lives in a home are not scanned. A fetter change (site-packages from `pyvenv.cfg` and the layout without running the interpreter, or no inherited capabilities for what it runs) would lift that. It affects fetter-agent's unit too, which allows the execution.
+4. **Lint**: add `[tool.ruff]` to `pyproject.toml` and clear its findings; check the `ASYNC230` ones in the supervisor and attach code.
+5. **fetter: sites of hook-derived packages** (fetter SPEC, Known issues): `diff_report::package_sites` should fall back to the pre-commit config a derived package (e.g. `black` from `psf/black`) was mapped from; 16 findings here lack sites because of it. A fetter patch release; fetter-scope then only bumps `FETTER_VERSION`.
+6. **Re-record the fixture streams** with fetter 5.5.0 (`tests/fixtures/streams/`, recorded under 5.0.0), so the fixtures carry `sites` and the TUI tests exercise them from real output rather than hand-built reports.
+7. **Purge outside a venv and in Xcode projects** needs a `--site` scope in fetter (see Open questions).
+8. **Open questions** below, notably transient changes between reports, net classification after folding, report acknowledgement, and control in attach mode.
 
 ## Contract with fetter
 
@@ -338,7 +341,7 @@ pyproject.toml          uv_build backend; textual, python-dotenv; dev: pytest, p
 fetter_scope/
   __main__.py           CLI: (default) tui, run (headless), attach FILE, digest [--preview|--html|--json|--send], check, install-fetter
   home.py               the ~/.fetter-scope directory and its paths
-  fetter_bin.py         resolve, version-check and install fetter-scope's own fetter binary
+  fetter_bin.py         resolve, version-check and install fetter-scope's own fetter (cargo, or the PyPI wheel's package and console-script launcher)
   config.py             config.toml + .env → frozen dataclasses
   events.py             event parsing (tolerant), the schema 1 event types as TypedDicts
   supervisor.py         launch, read, restart and stop fetter (asyncio subprocess); control channel (one outstanding request); attach (follow a file)
@@ -349,7 +352,7 @@ fetter_scope/
   scheduler.py          digest and alert timing; pure given "now"
   model.py              what the TUI shows, folded from entries (no Textual; tested directly)
   sites.py              open vulnerabilities per site over all history (Inventory; folding pure, saved as sites.json)
-  purge.py              purge one package from one site: the ecosystem registry (PURGEABLE), scoping, preview, fetter's purge-pattern
+  purge.py              purge one package from one site: the ecosystem registry (PURGEABLE) with a scoper per ecosystem, preview, fetter's purge-pattern and its 5.5.0 output
   tui.py                the Textual app
 examples/
   systemd/              fetter-scope.service (a locked-down system service), its config.toml and credentials.env
@@ -357,6 +360,7 @@ examples/
 tests/
   fixtures/streams/     recorded monitor-diff streams (user, host and paths made generic, as fetter's tests/fixtures/monitor)
   fake_fetter.py        prints a fixture stream with delays, honors --version, can exit early, answers scan/report/stop on stdin
+  fake_purge.py         fetter 5.5.0's unpack-files and purge-pattern on python, npm and go layouts (failures, skips, notes)
 ```
 
 `fetter-scope check` validates the configuration, the fetter binary (its path, or how to install it) and version, and the mail credentials (a dry run with no send), then prints what would run.
@@ -375,7 +379,9 @@ No test runs a real fetter scan, sends mail, or touches the network.
   - audit errors and missing scans as problems.
 - **Scheduler:** `every`/`at`/`weekday` alignment, catch-up after downtime, alert rate limiting, and backoff. All are driven by an injected clock.
 - **Supervisor:** `fake_fetter.py` for reading, restart with backoff, the three-exit stop, stopping on quit (`stop`, then terminate after the timeout), the version check, and attach-mode following of an appended file. Control channel: `s` is ignored while a request is outstanding, the next `request` scan acknowledges it, an unknown-command `error` is logged, a broken pipe is handled as an exit, and a stale pid in `state.json` is stopped.
-- **Integration (optional, marked):** one test runs the real fetter on a temporary `Cargo.lock` project with a stubbed `--cache-directory` and drives `scan`, `report` and `stop`; skipped when fetter-scope's fetter binary is not installed or the network is unavailable.
+- **Integration (planned, not written):** one test would run the real fetter on a temporary `Cargo.lock` project with a stubbed `--cache-directory` and drive `scan`, `report` and `stop`, skipped without fetter-scope's fetter binary or the network. A real 5.5.0 purge was checked by hand instead (see Picking this up).
+- **Install:** cargo via a stubbed `run`; PyPI via a stubbed `urlopen` and a fake wheel whose `run_with_argv` reads the process's arguments as fetter's does (so the launcher must be `python <script> args`): wheel choice by python, ABI and platform tags, the launcher and `fetter-lib/`, a missing console script, unsafe paths, an interpreter path with spaces, a virtualenv home's `lib/` left alone, and a cargo install removing `fetter-lib/`.
+- **Purge:** every scoper (mapped origins and refused shapes), eligibility (version, ecosystems without files, ownership, `~` sites of another user), preview refusal, the 5.5.0 log and summary (failures, skipped only, notes, a non-zero exit without detail, escaped quotes), and preview-then-purge against `fake_purge.py` for python and npm; in the TUI, marks, the dialog, the shared-cache warning (go), notes, the record and the report request.
 - **Store:** restart rebuilds the pending period, plus retention.
 - **Sites:** new minus resolved across reports, resolution by package version, a package removed or replaced at one of several sites, a successful purge (and failed or empty ones ignored), idempotent re-application, a fixed baseline replacing the set, sites from changes and removal, per-site counts and order, `sites.json` saved per report and topped up from events after pruning.
 - **Render:** a golden HTML and text for a fixture digest; the size limit with "and N more".
@@ -392,10 +398,12 @@ No test runs a real fetter scan, sends mail, or touches the network.
 6. [x] TUI: Vulnerabilities, Hooks, Mail tabs; keys; sorting and copy.
 7. [x] launchd and systemd examples, README.
 8. [x] TUI: Sites tab (per-site open vulnerabilities and CVSS summary), with the open-vulnerability state it needs.
+9. [x] Purge from the TUI with fetter's `purge-pattern`: one package from one site after a preview, Python virtual environments only (fetter 5.1.0–5.4.1); per package and Purge many… in a site's detail.
+10. [x] fetter 5.5.0: pinned and required; purge in every ecosystem that installs files (a scoper per ecosystem, the shared-cache warning, 5.5.0's log, summary and notes); `install-fetter --method pypi` as the wheel's package and console-script launcher.
 
 ## Out of scope for now
 
-- Accepting a baseline, `purge-invalid`, and purging several packages at once. Purging one package from one site is supported (see Purge).
+- Accepting a baseline, `purge-invalid`, and purging by pattern across sites. Purge removes chosen packages from chosen sites, each scoped to one site (see Purge).
 - Multiple systems. That is fetter.io's job (`monitor-scan`); fetter-scope is one system, one stream.
 - An LLM-written summary, which assistant-bom has. This could be added later under the same rule: it only explains numbers it is given.
 - Notifications other than email (Slack, webhooks, desktop). The delivery interface should allow adding them.
@@ -407,7 +415,7 @@ No test runs a real fetter scan, sends mail, or touches the network.
 - **Transient changes in fetter:** fetter's reports already miss changes that appear and disappear between two of its reports. Should fetter-scope set `report_period = period` by default so that every scan can be reported (the default above), or should fetter accumulate them itself (fetter SPEC milestone 27 follow-up)?
 - **Net classification after folding:** for the net kind of a folded package change (first `from` → last `to`), should fetter add a `compare` field, or a small `fetter compare-versions` command, rather than relying on the last step's kind?
 - **Report acknowledgement:** after a `report` command, a `request` scan with no report following means nothing changed, but a reader can only tell by waiting. Should fetter always write a report for a `report` command (as `--report always` does), or emit a small `report-skipped` event?
-- **Sites of hook-derived packages:** fetter 5.1.0 names no sites for a vulnerability in a package it derives from a pre-commit hook (e.g. `black` from `psf/black`); the site should be the `.pre-commit-config.yaml`. Recorded as an open known issue in fetter's SPEC; fetter-scope needs no change when it is fixed.
+- **Sites of hook-derived packages:** fetter (5.1.0, still in 5.5.0) names no sites for a vulnerability in a package it derives from a pre-commit hook (e.g. `black` from `psf/black`); the site should be the `.pre-commit-config.yaml`. Recorded as an open known issue in fetter's SPEC; fetter-scope needs no change when it is fixed.
 - **Interpreters run by a privileged scan:** fetter learns a Python's site-packages by running it (`python3 -S -c …`: `eco/python.rs` `get_site_package_dirs`, also `env_marker.rs`, `util.rs`). As a service with `--all-users` and `CAP_DAC_READ_SEARCH`, that runs any user's `bin/python3` beside a `pyvenv.cfg` with the capability (ambient, so inherited): shown in testing, where a planted script listed `/root`. fetter-scope's unit therefore forbids execution under homes and loses those venvs. Should fetter read a venv's `pyvenv.cfg` and layout instead of running it, or drop inherited capabilities (`PR_CAP_AMBIENT_CLEAR_ALL`) before running a discovered interpreter? Dropping them alone would not be enough, since without the capability fetter cannot run an interpreter inside another user's 0700 home at all; reading the layout covers both.
 - **Control in attach mode:** should fetter add a file or socket control channel (`--control fifo:PATH`?) so a TUI attached to a service's stream can rescan? Until then, attach mode is read-only.
 - **Settled:** a rescan trigger (fetter's `--control stdin`) and per-ecosystem counts (`scan.counts`) were added to fetter before 5.0.0.
