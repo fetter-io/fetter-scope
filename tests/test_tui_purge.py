@@ -7,17 +7,26 @@ from fetter_scope.events import parse_line
 from fetter_scope.model import Model
 from fetter_scope.tui import Detail, PurgeScreen, ScopeApp, SiteDetail
 from tests.test_digest import T0, report, vuln
-from tests.test_purge import fake_fetter, make_venv
+from tests.test_purge import fake_fetter, make_npm, make_venv, touch
 from tests.test_tui import SIZE, rows, show, until
 
 
-def model(site: str) -> Model:
-    """One report: a python finding at `site` (six 1.16.0) and an npm finding."""
-    py = vuln("PYSEC-six", key="six", version="1.16.0", score=9.8)
-    py["package"]["ecosystem"] = "python"
-    py["sites"] = [site]
+def finding(id_: str, eco: str, name: str, version: str, site: str, score: float) -> dict:
+    v = vuln(id_, key=name, version=version, score=score)
+    v["package"]["ecosystem"] = eco
+    v["sites"] = [site]
+    return v
+
+
+def model(site: str, npm_site: str = "/nowhere/node_modules", more=()) -> Model:
+    """One report: a python finding at `site` (six 1.16.0), an npm finding at `npm_site`
+    (left-pad 1.3.0), and a GitHub Actions finding (nothing installed to purge)."""
+    vulns = [finding("PYSEC-six", "python", "six", "1.16.0", site, 9.8),
+             finding("GHSA-npm", "npm", "left-pad", "1.3.0", npm_site, 7.5),
+             finding("GHSA-gha", "gha", "actions/checkout", "v1", "/r/.github/workflows/ci.yml", 5.0),
+             *more]
     m = Model(attached=True)
-    m.add(parse_line(json.dumps(report(10, status="alert", new_vulns=[vuln("GHSA-npm"), py]))))
+    m.add(parse_line(json.dumps(report(10, status="alert", new_vulns=vulns))))
     return m
 
 
@@ -49,10 +58,10 @@ class Runtime:
         await asyncio.Event().wait()
 
 
-def app_for(tmp_path, **kw):
+def app_for(tmp_path, more=(), **kw):
     site = make_venv(tmp_path)
-    m = model(str(site))
-    app = ScopeApp(m, fetter_version="5.1.0", fetter_binary=fake_fetter(tmp_path),
+    m = model(str(site), str(make_npm(tmp_path)), more)
+    app = ScopeApp(m, fetter_version="5.5.0", fetter_binary=fake_fetter(tmp_path),
                    now=lambda: T0 + 100, **kw)
     notes = []
     app.notify = lambda message, **k: notes.append(message)
@@ -68,11 +77,12 @@ async def test_purge_mark_and_ineligible_row(tmp_path):
     async with app.run_test(size=SIZE) as pilot:
         await show(pilot, "2")
         marks = {r[2]: r[0] for r in rows(app, "alerts")}
-        assert marks == {"python": "⌫", "npm": ""}
-        app.query_one("#alerts-table").move_cursor(row=row_index(app, "alerts", "npm"))
+        assert marks == {"python": "⌫", "npm": "⌫", "gha": ""}
+        app.query_one("#alerts-table").move_cursor(row=row_index(app, "alerts", "gha"))
         await show(pilot, "x")
         assert not isinstance(app.screen, PurgeScreen)
-        assert notes[-1] == "cannot purge: fetter 5.1.0 purges python only, not npm"
+        assert notes[-1] == ("cannot purge: gha installs no files to purge "
+                             "(fetter purges installed packages only)")
 
 
 async def test_preview_purge_logs_and_requests_a_report(tmp_path):
@@ -134,10 +144,10 @@ async def test_detail_and_site_detail_offer_purge(tmp_path):
     app, _, _ = app_for(tmp_path)
     async with app.run_test(size=SIZE) as pilot:
         await show(pilot, "2")
-        app.query_one("#alerts-table").move_cursor(row=row_index(app, "alerts", "npm"))
+        app.query_one("#alerts-table").move_cursor(row=row_index(app, "alerts", "gha"))
         await show(pilot, "enter")
         assert isinstance(app.screen, Detail) and not app.screen.query("#detail-purge")
-        assert "Cannot purge: fetter 5.1.0 purges python only" in str(
+        assert "Cannot purge: gha installs no files to purge" in str(
             app.screen.query_one("#detail", Static).render())
         await show(pilot, "escape")
         await show(pilot, "6")                        # Sites: the venv site has the finding
@@ -162,7 +172,7 @@ async def test_site_detail_has_a_purge_button_per_package(tmp_path):
         vulns.append(v)
     m = Model(attached=True)
     m.add(parse_line(json.dumps(report(10, status="alert", new_vulns=vulns))))
-    app = ScopeApp(m, fetter_version="5.1.0", fetter_binary=fake_fetter(tmp_path),
+    app = ScopeApp(m, fetter_version="5.5.0", fetter_binary=fake_fetter(tmp_path),
                    now=lambda: T0 + 100)
     app.notify = lambda message, **k: None
     async with app.run_test(size=SIZE) as pilot:
@@ -204,3 +214,45 @@ async def test_site_detail_has_a_purge_button_per_package(tmp_path):
         await until(pilot, lambda: [r[2] for r in rows(app, "sites") if "site-packages" in r[8]] == ["1"])
         await show(pilot, "enter")
         assert [t.name for t in app.screen.buttons.values()] == ["six"]
+
+
+async def test_npm_purge_from_the_tui_notes_the_package_managers_records(tmp_path):
+    app, _, notes = app_for(tmp_path)
+    app.runtime = runtime = Runtime(app.model)
+    npm_site = tmp_path / "app" / "node_modules"
+    async with app.run_test(size=SIZE) as pilot:
+        await show(pilot, "2")
+        app.query_one("#alerts-table").move_cursor(row=row_index(app, "alerts", "npm"))
+        await show(pilot, "x")
+        assert isinstance(app.screen, PurgeScreen)
+        go = app.screen.query_one("#purge-go", Button)
+        await until(pilot, lambda: not go.disabled)
+        preview = str(app.screen.query_one("#purge-preview", Static).render())
+        assert "left-pad-1.3.0 at " in preview and "left-pad" in preview
+        assert "package manager's records still list it" in preview
+        assert "shared by every" not in preview
+        await pilot.click("#purge-go")
+        await until(pilot, lambda: not isinstance(app.screen, PurgeScreen))
+        assert not (npm_site / "left-pad").exists()
+        entry = runtime.entries[-1].event
+        assert (entry["ecosystem"], entry["package"], entry["removed"], entry["skipped"]) == (
+            "npm", "left-pad-1.3.0", 1, 0)
+        assert "npm install" in entry["notes"][0]
+        assert any(m.startswith("purged left-pad-1.3.0") and "npm install" in m for m in notes)
+
+
+async def test_go_purge_warns_that_the_module_cache_is_shared(tmp_path):
+    mod = tmp_path / "mod"
+    touch(mod / "go.mod", "module example.com/mod\n")
+    (mod / "modcache" / "golang.org/x/net-v0.1.0").mkdir(parents=True)
+    go_vuln = finding("GO-net", "go", "golang.org/x/net", "v0.1.0", str(mod / "go.mod"), 8.0)
+    app, _, _ = app_for(tmp_path, more=[go_vuln])
+    async with app.run_test(size=SIZE) as pilot:
+        await show(pilot, "2")
+        app.query_one("#alerts-table").move_cursor(row=row_index(app, "alerts", "go"))
+        await show(pilot, "x")
+        assert isinstance(app.screen, PurgeScreen)
+        go = app.screen.query_one("#purge-go", Button)
+        await until(pilot, lambda: not go.disabled)
+        preview = str(app.screen.query_one("#purge-preview", Static).render())
+        assert "Go module cache, shared by every module" in preview

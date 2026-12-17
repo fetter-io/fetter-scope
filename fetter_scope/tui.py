@@ -565,6 +565,11 @@ class PurgeScreen(ModalScreen):
                 lines.append(f"    {rel}\n", style="dim")
             if len(pv.artifacts) > 8:
                 lines.append(f"    … and {len(pv.artifacts) - 8} more\n", style="dim")
+            if shared := purge_mod.shared_warning(t.ecosystem):
+                lines.append(f"    {shared}\n", style="yellow")
+            if t.ecosystem != "python":
+                lines.append("    Only files are removed; the package manager's records still "
+                             "list it.\n", style="dim")
         if not self.selected():
             lines.append("Nothing chosen.", style="dim")
         self.query_one("#purge-preview", Static).update(lines)
@@ -1012,7 +1017,7 @@ class ScopeApp(App):
         p = own("purge", ecosystem=t.ecosystem, package=t.pattern, name=t.name,
                 version=t.version, site=t.site,
                 command=plan.purge_cmd, removed=r.removed, failed=r.failed,
-                errors=r.errors[:5], **extra)
+                skipped=r.skipped, errors=r.errors[:5], notes=r.notes[:3], **extra)
         if self.runtime is not None:
             self.runtime.sink(p)                # stored, and back into the model through the tap
             return
@@ -1030,12 +1035,14 @@ class ScopeApp(App):
         self._purge_checked.clear()
         for t, r in results:
             if r.ok:
-                self.notify(f"purged {t.pattern} from {t.site}: {plural(r.removed, 'file')} "
-                            "and directories removed", timeout=8)
+                note = f". {r.notes[0]}" if r.notes else ""
+                self.notify(f"purged {t.pattern} from {t.site} ({plural(r.removed, 'path')} "
+                            f"removed; a directory counts once){note}", timeout=12 if note else 8)
             else:
                 why = r.error or "; ".join(r.errors[:2]) or "nothing was removed"
+                kept = f", {r.skipped} kept" if r.skipped else ""
                 self.notify(f"purge of {t.pattern} from {t.site}: {r.removed} removed, "
-                            f"{r.failed} failed ({why})", severity="error", timeout=12)
+                            f"{r.failed} failed{kept} ({why})", severity="error", timeout=12)
         if any(r.removed for _, r in results):
             if self.runtime is not None:
                 self.run_worker(self._request("report"))    # show the removal now

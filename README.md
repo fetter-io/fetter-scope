@@ -10,17 +10,18 @@ accumulates it, and delivers it. See [SPEC.md](SPEC.md) for the design.
 
 ## Setup
 
-Requires Python 3.14 and fetter 5.1.0 or later.
+Requires Python 3.14 and fetter 5.5.0 or later.
 
 ```
 uv tool install .                # or: pip install --user .
-fetter-scope install-fetter      # installs fetter 5.1.0 to ~/.fetter-scope/bin (cargo, else PyPI)
+fetter-scope install-fetter      # installs fetter 5.5.0 to ~/.fetter-scope (cargo, else PyPI)
 fetter-scope check               # configuration, fetter binary, mail; prints what would run
 fetter-scope                     # the terminal app
 ```
 
-fetter 5.1.0 is not yet on PyPI, so without a Rust toolchain (`cargo` on `PATH`)
-`install-fetter` fails for now.
+Without a Rust toolchain, `install-fetter` uses fetter's PyPI wheel for the Python running
+fetter-scope: its package goes to `~/.fetter-scope/fetter-lib/`, and `bin/fetter` is its console script,
+run by that Python (so reinstall with `install-fetter --force` if that environment is replaced).
 
 fetter-scope keeps everything in `~/.fetter-scope/` (`--home DIR` or `$FETTER_SCOPE_HOME` to
 change it), created with mode 0700 since events contain user names and paths:
@@ -127,10 +128,18 @@ check` verifies the credentials without sending.
 in a row's detail, removes that package with fetter's `purge-pattern`. A site's detail (Enter on
 Sites) groups its findings by package, with a Purge button on each package and Purge many… at the
 top for several at once.
-- **Scope:** it is limited to the one site you choose, and to a virtual environment you own (fetter
-  purges Python packages only so far).
+- **Scope:** it is limited to the one site you choose, which must be your own. Every ecosystem
+  that installs files can be purged: Python (in a virtual environment), npm, VS Code, Cargo, Ruby,
+  PHP, NuGet, Pub, Hex, Swift, Go, Firefox and Chromium. GitHub Actions and pre-commit install
+  nothing, and a lockfile names packages without installing them, so those are not offered.
+  Neither is a NuGet legacy `packages` folder nor an Xcode project's packages, which fetter cannot
+  narrow to one project.
 - **Preview:** a dialog lists exactly the files fetter would delete. Purge stays disabled if the
-  preview names any other site.
+  preview names any other site. For Go, Pub and NuGet the files are in a cache shared by every
+  project, and the dialog says so. Only files are removed: the package manager's records still
+  list the package (fetter's note on restoring them is shown after the purge).
+- **Kept:** fetter never purges an unpacked Chromium extension or a development Firefox add-on;
+  such a purge is reported as kept, not removed.
 - **Record:** each purge is logged, listed in the next digest, and followed by a report so the
   removal shows at once.
 
@@ -195,7 +204,7 @@ sudo "$(command -v uv)" pip install --python /opt/fetter-scope/bin/python --comp
 sudo /opt/fetter-scope/bin/fetter-scope --home /opt/fetter-scope install-fetter   # → /opt/fetter-scope/bin/fetter
 ```
 
-Without a root Rust toolchain, build fetter as yourself (`cargo install fetter --version =5.1.0
+Without a root Rust toolchain, build fetter as yourself (`cargo install fetter --version =5.5.0
 --locked`) and copy it: `sudo install -m 0755 ~/.cargo/bin/fetter /opt/fetter-scope/bin/fetter`.
 
 Then the configuration, credentials and unit:
@@ -240,6 +249,13 @@ It restarts after a crash (at most every 10 minutes), runs at background priorit
 0077, and gives fetter-scope 45 s to stop. macOS privacy controls can keep a background process
 out of `~/Documents`, `~/Desktop` and `~/Downloads`; give `~/.fetter-scope/bin/fetter` Full Disk
 Access (System Settings, Privacy & Security) for packages there to be seen.
+
+## Upgrading to fetter 5.5.0
+
+fetter-scope requires fetter 5.5.0, whose purge works in every ecosystem and reports its results
+in a new form. An older binary is refused at start. Run `fetter-scope install-fetter`, which
+replaces `~/.fetter-scope/bin/fetter`, or upgrade a binary configured with `[fetter] binary`.
+Stored events and `sites.json` carry over.
 
 ## Upgrading from fetter 5.0.0
 

@@ -5,10 +5,13 @@ whatever `fetter` is on PATH (often an older PyPI install); `[fetter] binary` ov
 explicit path. PATH is never searched. fetter is not a Python dependency.
 
 `install` gets the binary from crates.io with `cargo install` when a Rust toolchain is present,
-and otherwise from the PyPI wheel, fetched with urllib, checked against PyPI's sha256, and with
-only the binary extracted (nothing is installed into the Python environment; `uv tool`
-environments have no pip). Either way the binary is staged in a temp directory under the home,
-checked with `--version`, then moved into place.
+and otherwise from PyPI. fetter's wheel is not a binary but a Python extension module (built by
+maturin) with a console script, `fetter = "fetter:run_with_argv"`. The wheel for the Python
+running fetter-scope is fetched with urllib and checked against PyPI's sha256; its package is
+extracted to `~/.fetter-scope/fetter-lib/`, and `bin/fetter` is written as that console script,
+the launcher pip would write, importing from `../fetter-lib`. Nothing is installed into the Python
+environment (`uv tool` environments have no pip). Either way the result is staged in a temp
+directory under the home, checked with `--version`, then moved into place.
 """
 import hashlib
 import io
@@ -31,8 +34,8 @@ from fetter_scope import __version__
 from fetter_scope.config import FetterConfig
 from fetter_scope.home import Home
 
-FETTER_VERSION = "5.1.0"
-MIN_VERSION = (5, 1, 0)
+FETTER_VERSION = "5.5.0"
+MIN_VERSION = (5, 5, 0)
 PYPI_URL = "https://pypi.org/pypi/fetter/{version}/json"
 RUSTUP_URL = "https://rustup.rs"
 VERSION_TIMEOUT = 30
@@ -165,15 +168,65 @@ def _platform_matches(tag: str) -> bool:
     return False
 
 
+def _python_matches(py: str, abi: str) -> bool:
+    """Whether a wheel's python and ABI tags (e.g. `cp314`, `cp314`) load in this interpreter.
+    fetter's extension module is built per CPython version; `abi3` (the stable ABI) loads in
+    that version or later, and `none` (no extension) anywhere."""
+    me = sys.version_info[:2]
+    for tag in py.split("."):
+        if abi == "none" and tag in ("py3", f"py{me[0]}{me[1]}", f"cp{me[0]}{me[1]}"):
+            return True
+        if not tag.startswith("cp") or not tag[2:].isdigit() or len(tag) < 4:
+            continue
+        built = (int(tag[2]), int(tag[3:]))
+        if abi == f"cp{me[0]}{me[1]}" and built == me:
+            return True
+        if abi == "abi3" and built[0] == me[0] and built <= me:
+            return True
+    return False
+
+
 def _select_wheel(files: list[dict]) -> dict | None:
-    """The first binary wheel whose platform tag matches this system."""
+    """The first binary wheel whose python, ABI and platform tags match this interpreter and system."""
     for f in files:
         name = f.get("filename", "")
         if f.get("packagetype") != "bdist_wheel" or not name.endswith(".whl"):
             continue
         parts = name[:-4].split("-")
-        if len(parts) >= 5 and _platform_matches(parts[-1]):
+        if len(parts) >= 5 and _python_matches(parts[-3], parts[-2]) and _platform_matches(parts[-1]):
             return f
+    return None
+
+
+# The console script pip writes for fetter's `[project.scripts]` entry, importing the package from
+# ../fetter-lib (`Home.fetter_lib`). No interpreter flags (such as -I) on the #! line: fetter's run_with_argv reads the
+# process's arguments and skips only the first, the interpreter, so the script path must follow it.
+LAUNCHER = """#!{python}
+# fetter {version} from PyPI: its console script `fetter = "{module}:{func}"`, with the wheel's
+# package in ../fetter-lib. Written by fetter-scope install-fetter; `install-fetter --force` rewrites it.
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "{lib}"))
+from {module} import {func}
+
+if __name__ == "__main__":
+    sys.exit({func}())
+"""
+_ENTRY = re.compile(r"^\s*fetter\s*=\s*([A-Za-z_][\w.]*)\s*:\s*([A-Za-z_]\w*)\s*$")
+
+
+def _console_script(zf: zipfile.ZipFile) -> tuple[str, str] | None:
+    """The `fetter` console script in the wheel's entry_points.txt: (module, function)."""
+    names = [n for n in zf.namelist() if re.fullmatch(r"fetter-[^/]+\.dist-info/entry_points\.txt", n)]
+    if not names:
+        return None
+    section = ""
+    for line in zf.read(names[0]).decode(errors="replace").splitlines():
+        if line.strip().startswith("["):
+            section = line.strip()
+        elif section == "[console_scripts]" and (m := _ENTRY.match(line)):
+            return m.group(1), m.group(2)
     return None
 
 
@@ -186,6 +239,13 @@ def _fetch(url: str, urlopen_: Callable) -> bytes:
 def _pypi_install(staging: Path, version: str, urlopen_: Callable) -> Path:
     no_pypi = (f"fetter {version} is not on PyPI (yet); install a Rust toolchain "
                f"({RUSTUP_URL}) and retry, which builds it with cargo")
+    # the launcher is a #! script: no Windows, and no interpreter path a #! line cannot hold
+    if sys.platform == "win32":
+        raise InstallError(f"installing from PyPI needs a POSIX system; install a Rust toolchain "
+                           f"({RUSTUP_URL}) and retry, which builds fetter with cargo")
+    if not sys.executable or any(c.isspace() for c in sys.executable):
+        raise InstallError(f"cannot write a launcher for the Python at {sys.executable!r} "
+                           f"(a path with spaces); install a Rust toolchain ({RUSTUP_URL}) and retry")
     try:
         meta = json.loads(_fetch(PYPI_URL.format(version=version), urlopen_))
     except HTTPError as e:
@@ -197,7 +257,8 @@ def _pypi_install(staging: Path, version: str, urlopen_: Callable) -> Path:
 
     wheel = _select_wheel(meta.get("urls", []))
     if wheel is None:
-        raise InstallError(f"no fetter {version} wheel on PyPI for {sys.platform} "
+        py = f"Python {sys.version_info[0]}.{sys.version_info[1]}"
+        raise InstallError(f"no fetter {version} wheel on PyPI for {py} on {sys.platform} "
                            f"{platform.machine()}; install a Rust toolchain ({RUSTUP_URL}) and retry")
     print(f"downloading {wheel['filename']}", flush=True)
     try:
@@ -208,14 +269,24 @@ def _pypi_install(staging: Path, version: str, urlopen_: Callable) -> Path:
     if not expect or hashlib.sha256(data).hexdigest() != expect:
         raise InstallError(f"{wheel['filename']}: sha256 does not match PyPI's")
 
-    target = staging / "bin" / Home(staging).fetter.name
     with zipfile.ZipFile(io.BytesIO(data)) as zf:
-        members = [n for n in zf.namelist()
-                   if re.fullmatch(r"fetter-[^/]+\.data/scripts/" + re.escape(target.name), n)]
-        if not members:
-            raise InstallError(f"{wheel['filename']} holds no fetter binary")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(zf.read(members[0]))
+        entry = _console_script(zf)
+        if entry is None:
+            raise InstallError(f"{wheel['filename']} defines no fetter console script")
+        lib = staging / Home(staging).fetter_lib.name
+        for info in zf.infolist():
+            parts = Path(info.filename).parts
+            if info.is_dir() or not parts or parts[0].endswith((".dist-info", ".data")):
+                continue
+            if Path(info.filename).is_absolute() or ".." in parts:
+                raise InstallError(f"{wheel['filename']}: unsafe path {info.filename!r}")
+            out = lib.joinpath(*parts)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(zf.read(info))
+    target = staging / "bin" / Home(staging).fetter.name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(LAUNCHER.format(python=sys.executable, version=version, lib=lib.name,
+                                      module=entry[0], func=entry[1]))
     target.chmod(0o755)
     return target
 
@@ -263,6 +334,10 @@ def install(home: Home, method: str = "auto", force: bool = False, *,
             raise InstallError(f"installed binary reports {checked.version_str}, expected {version}")
         try:
             home.bin_dir.mkdir(parents=True, exist_ok=True)
+            shutil.rmtree(home.fetter_lib, ignore_errors=True)   # a binary needs none
+            staged_lib = Home(staging).fetter_lib
+            if staged_lib.is_dir():
+                os.replace(staged_lib, home.fetter_lib)         # the launcher imports from it
             os.replace(built, home.fetter)
         except OSError as e:
             raise InstallError(f"cannot install to {home.fetter}: {e.strerror or e}") from None

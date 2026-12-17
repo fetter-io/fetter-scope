@@ -143,7 +143,7 @@ def launched(home, *flags, mailer_env=None, toml=""):
     store, sender = Store(home), Sender()
     mailer = Mailer(cfg, store, send=sender)
     runtime = Runtime(cmd(*flags), store, out=None, timing=FAST, signals=False, mailer=mailer)
-    app = ScopeApp(Model(), runtime=runtime, store=store, mailer=mailer, fetter_version="5.1.0",
+    app = ScopeApp(Model(), runtime=runtime, store=store, mailer=mailer, fetter_version="5.5.0",
                    load_config=lambda: config.load(home, environ=ENV))
     runtime.tap = app.ingest
     return app, store, sender

@@ -1,15 +1,16 @@
 """Purging an installed package from one site with fetter's `purge-pattern`.
 
 fetter's `purge-pattern --pattern P` removes every package matching P (`name-version`, glob) from
-every installed site its scan finds, without asking and without a dry run. fetter-scope therefore
-narrows the scan to one origin and one ecosystem (`-E <eco> --origin <origin>`), previews exactly
-what would be removed with `unpack-files` under the same scope, and purges only when the preview
-names the chosen site and nothing else.
+every installed site its scan finds, without asking. fetter-scope therefore narrows the scan to one
+origin and one ecosystem (`-E <eco> --origin <origin>`), previews exactly what would be removed
+with `unpack-files` under the same scope, and purges only when the preview names the chosen site
+and nothing else.
 
 The only ecosystem-specific step is mapping a site to the origin that scopes fetter to it, so
 ecosystems are added in one place, `PURGEABLE`: the first fetter version whose `purge-pattern`
-removes that ecosystem's packages, and its scoper (site → `Scope`). Everything else here and in
-the TUI is ecosystem-agnostic. fetter 5.1.0 through 5.4.1 purge Python packages only.
+removes that ecosystem's packages, its scoper (site → `Scope`), and a warning when its files live
+in a cache shared by every project. Everything else here and in the TUI is ecosystem-agnostic.
+fetter 5.5.0 purges every ecosystem that installs files (all but GitHub Actions and pre-commit).
 """
 import asyncio
 import os
@@ -39,6 +40,10 @@ Scoper = Callable[[Path], "Scope | str"]    # a site → its Scope, or why it ca
 class Support:
     since: tuple[int, int, int]     # the first fetter version whose purge-pattern removes it
     scope: Scoper
+    shared: str = ""                # set when its files are in a cache shared by every project
+
+
+NOT_INSTALLED = "a lockfile or manifest names packages; nothing is installed there to purge"
 
 
 def python_scope(site: Path) -> Scope | str:
@@ -54,11 +59,128 @@ def python_scope(site: Path) -> Scope | str:
     return "not in a virtual environment (fetter can scope a purge to a venv only)"
 
 
-# Add an ecosystem when fetter's purge-pattern supports it: its first fetter version, and a
-# scoper mapping one of its sites to the origin that limits fetter to that site.
+def _at(origin: Path, site: Path) -> Scope:
+    """fetter runs nothing outside Python: the origin and the site must be the user's own."""
+    return Scope(origin, (origin, site))
+
+
+def npm_scope(site: Path) -> Scope | str:
+    """`<project>/node_modules` → the project; a `node_modules` without a `package.json` beside
+    it (a global install directory) is its own origin."""
+    if site.name != "node_modules":
+        return NOT_INSTALLED
+    return _at(site.parent if (site.parent / "package.json").is_file() else site, site)
+
+
+def vscode_scope(site: Path) -> Scope | str:
+    """`<editor data dir>/extensions` → the editor data dir (`~/.vscode`, `~/.cursor`, …)."""
+    return _at(site.parent, site) if site.name == "extensions" else NOT_INSTALLED
+
+
+def cargo_scope(site: Path) -> Scope | str:
+    """`$CARGO_HOME/.crates2.json` (or `.crates.toml`) → `$CARGO_HOME`; `<workspace>/target` →
+    the workspace, whose `Cargo.lock` the build output is matched against."""
+    if site.name in (".crates2.json", ".crates.toml"):
+        return _at(site.parent, site)
+    if site.name == "target" and (site.parent / "Cargo.lock").is_file():
+        return _at(site.parent, site)
+    return NOT_INSTALLED
+
+
+def ruby_scope(site: Path) -> Scope | str:
+    """A gem directory (with `specifications/`) is its own origin."""
+    return _at(site, site) if (site / "specifications").is_dir() else NOT_INSTALLED
+
+
+def php_scope(site: Path) -> Scope | str:
+    """`<project>/vendor` → the project; an installed vendor directory without a project above it
+    is its own origin."""
+    if not site.is_dir():
+        return NOT_INSTALLED
+    if site.name == "vendor" and (site.parent / "composer.json").is_file():
+        return _at(site.parent, site)
+    return _at(site, site)
+
+
+def nuget_scope(site: Path) -> Scope | str:
+    """`<project>/obj/project.assets.json` → the project; `<app>/*.deps.json` → the installed
+    application. A solution's legacy `packages` folder cannot be traced back to its project."""
+    if site.name == "project.assets.json" and site.parent.name == "obj":
+        return _at(site.parent.parent, site)
+    if site.name.endswith(".deps.json"):
+        return _at(site.parent, site)
+    if site.is_dir():
+        return "a legacy packages folder (purge it from its project with fetter)"
+    return NOT_INSTALLED
+
+
+def pub_scope(site: Path) -> Scope | str:
+    """`<package>/.dart_tool/package_config.json` → the package."""
+    if site.name == "package_config.json" and site.parent.name == ".dart_tool":
+        return _at(site.parent.parent, site)
+    return NOT_INSTALLED
+
+
+def hex_scope(site: Path) -> Scope | str:
+    """`<project>/deps` (Mix) → the project; `<project>/_build/default/lib` (rebar3) → the project."""
+    if site.name == "deps" and (site.parent / "mix.exs").is_file():
+        return _at(site.parent, site)
+    if site.parts[-3:] == ("_build", "default", "lib"):
+        return _at(site.parents[2], site)
+    return NOT_INSTALLED
+
+
+def swift_scope(site: Path) -> Scope | str:
+    """`<package>/.build/workspace-state.json` → the package. An Xcode project's state is under
+    DerivedData, which does not name the project, so it cannot be scoped."""
+    if site.name == "workspace-state.json" and site.parent.name == ".build":
+        return _at(site.parent.parent, site)
+    if site.name == "workspace-state.json":
+        return "an Xcode project's packages (in DerivedData, which does not name the project)"
+    return NOT_INSTALLED
+
+
+def go_scope(site: Path) -> Scope | str:
+    """`<module>/go.mod` → the module: Go's packages are found through the go.mod requiring them."""
+    return _at(site.parent, site) if site.name == "go.mod" else NOT_INSTALLED
+
+
+def profile_scope(site: Path) -> Scope | str:
+    """A browser profile (Firefox, Chromium) is its own origin."""
+    return _at(site, site) if site.is_dir() else NOT_INSTALLED
+
+
+V5_5 = (5, 5, 0)
+
+# Add an ecosystem when fetter's purge-pattern supports it: its first fetter version, a scoper
+# mapping one of its sites to the origin that limits fetter to that site, and a warning when its
+# files are shared by every project (after fetter's own notes, `purge_note` in its cli.rs).
 PURGEABLE: dict[str, Support] = {
-    "python": Support((5, 0, 0), python_scope),
+    "python": Support(V5_5, python_scope),
+    "npm": Support(V5_5, npm_scope),
+    "vscode": Support(V5_5, vscode_scope),
+    "cargo": Support(V5_5, cargo_scope),
+    "ruby": Support(V5_5, ruby_scope),
+    "php": Support(V5_5, php_scope),
+    "nuget": Support(V5_5, nuget_scope, shared=(
+        "Removed from NuGet's global packages folder, shared by every project; "
+        "`dotnet restore` downloads it again.")),
+    "pub": Support(V5_5, pub_scope, shared=(
+        "Removed from the pub cache, shared by every project; `dart pub get` downloads it again.")),
+    "hex": Support(V5_5, hex_scope),
+    "swift": Support(V5_5, swift_scope),
+    "go": Support(V5_5, go_scope, shared=(
+        "Removed from the Go module cache, shared by every module; `go mod download` downloads "
+        "it again (binaries built with it are unchanged).")),
+    "firefox": Support(V5_5, profile_scope),
+    "chromium": Support(V5_5, profile_scope),
 }
+
+
+def shared_warning(ecosystem: str) -> str:
+    """The warning for an ecosystem whose files are shared by every project, or ""."""
+    s = PURGEABLE.get(ecosystem)
+    return s.shared if s is not None else ""
 
 
 def current_user() -> str:
@@ -128,8 +250,8 @@ def check(target: Target, fetter_version: str, binary: Path | str | None,
             return f"{target.ecosystem} needs fetter {need} or later (this is {fetter_version or '?'})"
         if not can:
             return f"fetter {fetter_version or '(version unknown)'} cannot purge packages"
-        return (f"fetter {fetter_version} purges {', '.join(can)} only, "
-                f"not {target.ecosystem or 'this'}")
+        return (f"{target.ecosystem or 'this ecosystem'} installs no files to purge "
+                "(fetter purges installed packages only)")
     if binary is None:
         return "no fetter binary (see `fetter-scope check`)"
     if not target.version:
@@ -199,27 +321,44 @@ def parse_preview(text: str) -> Preview:
     return pv
 
 
-_LOG = re.compile(r'(Removing (?:file|directory): "(?P<ok>[^"]*)")'
-                  r'|(Failed to remove (?:file|directory) "(?P<bad>[^"]*)": (?P<err>.*))')
+_LOG = re.compile(r'(Removed "(?P<ok>(?:[^"\\]|\\.)*)")'
+                  r'|(Failed to remove "(?P<bad>(?:[^"\\]|\\.)*)": (?P<err>.*))')
+_SUMMARY = re.compile(r"fetter: purge: (\d+) removed, (\d+) skipped, (\d+) failed")
+_NOTE = re.compile(r"^fetter: (?P<eco>[a-z]+): (?P<note>.+)$")
 
 
 @dataclass
 class Result:
-    removed: int = 0
-    failed: int = 0
+    removed: int = 0                # paths removed (a directory counts once)
+    failed: int = 0                 # paths that could not be removed
+    skipped: int = 0                # package × site records fetter kept (e.g. an unpacked extension)
     errors: list[str] = field(default_factory=list)
-    error: str = ""                 # the purge could not run
+    notes: list[str] = field(default_factory=list)   # fetter's note on the package manager's records
+    error: str = ""                 # the purge could not run, or failed without saying why
+    records: tuple[int, int, int] | None = None      # fetter's summary: removed, skipped, failed
 
     @property
     def ok(self) -> bool:
-        return not self.error and not self.failed and self.removed > 0
+        if self.error or self.failed:
+            return False
+        if self.records is not None:
+            return self.records[2] == 0 and self.records[0] > 0
+        return self.removed > 0
 
 
-def parse_purge_log(stderr: str) -> Result:
-    """fetter's `--log` lines from a purge: `Removing file: "…"` after each removal, `Failed to
-    remove file "…": error` for each failure (fetter's exit code does not report failures)."""
+def parse_purge_log(stderr: str, code: int | None = 0) -> Result:
+    """fetter's stderr from `--log purge-pattern` (5.5.0): `Removed "…"` after each removal,
+    `Failed to remove "…": error` for each failure, notes per ecosystem (`fetter: npm: …`), and a
+    summary, `fetter: purge: N removed, N skipped, N failed`. fetter exits non-zero on a failure."""
     r = Result()
     for line in stderr.splitlines():
+        if m := _SUMMARY.search(line):
+            r.records = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            r.skipped = r.records[1]
+            continue
+        if (m := _NOTE.match(line.strip())) and m.group("eco") in PURGEABLE:
+            r.notes.append(m.group("note"))
+            continue
         m = _LOG.search(line)
         if m is None:
             continue
@@ -228,6 +367,11 @@ def parse_purge_log(stderr: str) -> Result:
         else:
             r.failed += 1
             r.errors.append(f"{m.group('bad')}: {m.group('err').strip()}")
+    if code not in (0, None) and not r.failed and not (r.records and r.records[2]):
+        tail = [ln for ln in stderr.strip().splitlines() if ln.strip()][-2:]
+        r.error = f"purge failed ({code}): {' '.join(tail)[:200]}" if tail else f"purge failed ({code})"
+    if not r.error and not r.removed and r.skipped and not r.failed:
+        r.error = "kept by fetter: an unpacked extension or development add-on is never purged"
     return r
 
 
@@ -263,4 +407,4 @@ async def purge(plan: Plan, timeout: float = TIMEOUT) -> Result:
     code, _, err = await run(plan.purge_cmd, timeout)
     if code is None:
         return Result(error=err)
-    return parse_purge_log(err)
+    return parse_purge_log(err, code)

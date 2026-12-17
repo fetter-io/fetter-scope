@@ -328,12 +328,14 @@ def fold(entries: Iterable[dict], start: float, end: float, *,
                 problems.append({"kind": kind, "time": t, "message": str(e.get("message", ""))})
             elif kind == "purge":
                 item = {k: e.get(k) for k in ("ecosystem", "package", "site", "removed", "failed")}
+                item |= {k: e[k] for k in ("skipped", "notes") if e.get(k)}     # fetter 5.5.0
                 purged.append(item | {"time": t})
                 if e.get("failed") or e.get("error"):
                     why = e.get("error") or "; ".join(e.get("errors") or [])
                     problems.append({"kind": "purge", "time": t, "message":
                                      f"purge of {e.get('package')} from {e.get('site')}: "
-                                     f"{e.get('failed') or 0} failed ({why})"})
+                                     + (f"{e['failed']} failed" if e.get("failed") else "not removed")
+                                     + f" ({why})"})
             continue
         match kind:
             case "start":

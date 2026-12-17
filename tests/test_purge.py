@@ -60,7 +60,7 @@ def test_python_scope(tmp_path):
 
 def test_check_plans_a_scoped_purge(tmp_path):
     site = make_venv(tmp_path)
-    plan = check(Target("python", "six", "1.16.0", str(site)), "5.1.0", "/bin/fetter",
+    plan = check(Target("python", "six", "1.16.0", str(site)), "5.5.0", "/bin/fetter",
                  ["--all-users", "--root", "/a", "/b", "--user-site", "-E", "python,npm"])
     assert isinstance(plan, Plan)
     scoped = ["/bin/fetter", "--user-site", "-E", "python", "--origin", str(tmp_path / "v1"),
@@ -70,12 +70,18 @@ def test_check_plans_a_scoped_purge(tmp_path):
 
 
 @pytest.mark.parametrize("target,version,reason", [
-    (Target("npm", "lodash", "4.17.15", "/p/node_modules"), "5.1.0", "purges python only, not npm"),
-    (Target("python", "six", "", "/v/lib"), "5.1.0", "no installed version"),
-    (Target("python", "six", "1.0", ""), "5.1.0", "site is not known"),
-    (Target("python", "six", "1.0", "/usr/lib/python3/dist-packages"), "5.1.0",
+    (Target("gha", "actions/checkout", "v4", "/r/.github/workflows/ci.yml"), "5.5.0",
+     "gha installs no files to purge"),
+    (Target("precommit", "psf/black", "24.1.0", "/r/.pre-commit-config.yaml"), "5.5.0",
+     "precommit installs no files to purge"),
+    (Target("cargo", "serde", "1.0.0", "/p/Cargo.lock"), "5.5.0", "nothing is installed there"),
+    (Target("python", "six", "", "/v/lib"), "5.5.0", "no installed version"),
+    (Target("python", "six", "1.0", ""), "5.5.0", "site is not known"),
+    (Target("python", "six", "1.0", "/usr/lib/python3/dist-packages"), "5.5.0",
      "not in a virtual environment"),
-    (Target("python", "six", "1.0", "/v"), "4.1.0", "python needs fetter 5.0.0 or later"),
+    (Target("python", "six", "1.0", "/v"), "5.4.1", "python needs fetter 5.5.0 or later"),
+    (Target("npm", "lodash", "4.17.15", "/p/node_modules"), "5.4.1",
+     "npm needs fetter 5.5.0 or later"),
 ])
 def test_check_refuses(target, version, reason):
     assert reason in check(target, version, "/bin/fetter")
@@ -83,33 +89,132 @@ def test_check_refuses(target, version, reason):
 
 def test_check_refuses_another_users_venv(tmp_path):
     site = make_venv(tmp_path)
-    reason = check(Target("python", "six", "1.16.0", str(site)), "5.1.0", "/bin/fetter",
+    reason = check(Target("python", "six", "1.16.0", str(site)), "5.5.0", "/bin/fetter",
                    uid=os.geteuid() + 1)
     assert reason == f"{tmp_path / 'v1'} belongs to another user"
 
 
 def test_check_without_binary(tmp_path):
     site = make_venv(tmp_path)
-    assert "no fetter binary" in check(Target("python", "six", "1.16.0", str(site)), "5.1.0", None)
+    assert "no fetter binary" in check(Target("python", "six", "1.16.0", str(site)), "5.5.0", None)
 
 
 def test_registry_is_the_only_ecosystem_switch(tmp_path, monkeypatch):
     """Adding an ecosystem is one PURGEABLE entry: version-gated, with its own scoper."""
     proj = tmp_path / "proj"
-    (proj / "node_modules").mkdir(parents=True)
-    npm = Support((5, 5, 0), lambda site: Scope(site.parent, (site.parent,)))
-    monkeypatch.setitem(PURGEABLE, "npm", npm)
-    t = Target("npm", "lodash", "4.17.15", str(proj / "node_modules"))
-    assert check(t, "5.4.1", "/bin/fetter") == "npm needs fetter 5.5.0 or later (this is 5.4.1)"
-    assert supported("5.4.1") == ["python"] and supported("5.5.0") == ["npm", "python"]
-    plan = check(t, "5.5.0", "/bin/fetter")
+    (proj / "lib").mkdir(parents=True)
+    monkeypatch.setitem(PURGEABLE, "maven", Support((5, 6, 0), lambda s: Scope(s.parent, (s.parent,))))
+    t = Target("maven", "guava", "33.0.0", str(proj / "lib"))
+    assert check(t, "5.5.0", "/bin/fetter") == "maven needs fetter 5.6.0 or later (this is 5.5.0)"
+    assert "maven" not in supported("5.5.0") and "maven" in supported("5.6.0")
+    plan = check(t, "5.6.0", "/bin/fetter")
     assert isinstance(plan, Plan)
-    assert plan.purge_cmd[1:5] == ["-E", "npm", "--origin", str(proj)]
+    assert plan.purge_cmd[1:5] == ["-E", "maven", "--origin", str(proj)]
+
+
+def test_every_ecosystem_that_installs_files_is_purgeable_on_5_5():
+    assert supported("5.4.1") == []
+    assert supported("5.5.0") == sorted([
+        "python", "npm", "vscode", "cargo", "ruby", "php", "nuget", "pub", "hex", "swift", "go",
+        "firefox", "chromium"])
+    assert {e for e, s in PURGEABLE.items() if s.shared} == {"go", "nuget", "pub"}
 
 
 def test_registry_entries_are_complete():
     for eco, s in PURGEABLE.items():
         assert callable(s.scope) and len(s.since) == 3, eco
+
+
+def touch(p: Path, text: str = "") -> Path:
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text)
+    return p
+
+
+def origin_of(eco: str, site: Path) -> Path | str:
+    scope = PURGEABLE[eco].scope(site)
+    if isinstance(scope, str):
+        return scope
+    assert site in scope.owned and scope.origin in scope.owned
+    return scope.origin
+
+
+def test_scopers_map_installed_sites_to_their_origins(tmp_path):
+    t = tmp_path
+    touch(t / "app" / "package.json")
+    (t / "app" / "node_modules").mkdir()
+    (t / "global" / "lib" / "node_modules").mkdir(parents=True)
+    (t / ".vscode" / "extensions").mkdir(parents=True)
+    touch(t / ".cargo" / ".crates2.json")
+    touch(t / "crate" / "Cargo.lock")
+    (t / "crate" / "target").mkdir()
+    (t / "gems" / "3.3.0" / "specifications").mkdir(parents=True)
+    touch(t / "web" / "composer.json")
+    (t / "web" / "vendor").mkdir()
+    (t / "shipped-vendor").mkdir()
+    touch(t / "net" / "obj" / "project.assets.json")
+    touch(t / "tool" / "tool.deps.json")
+    touch(t / "dart" / ".dart_tool" / "package_config.json")
+    touch(t / "mix" / "mix.exs")
+    (t / "mix" / "deps").mkdir()
+    (t / "erl" / "_build" / "default" / "lib").mkdir(parents=True)
+    touch(t / "swiftpkg" / ".build" / "workspace-state.json")
+    touch(t / "gomod" / "go.mod")
+    (t / "ff" / "abc.default").mkdir(parents=True)
+    expected = {
+        ("npm", t / "app" / "node_modules"): t / "app",
+        ("npm", t / "global" / "lib" / "node_modules"): t / "global" / "lib" / "node_modules",
+        ("vscode", t / ".vscode" / "extensions"): t / ".vscode",
+        ("cargo", t / ".cargo" / ".crates2.json"): t / ".cargo",
+        ("cargo", t / "crate" / "target"): t / "crate",
+        ("ruby", t / "gems" / "3.3.0"): t / "gems" / "3.3.0",
+        ("php", t / "web" / "vendor"): t / "web",
+        ("php", t / "shipped-vendor"): t / "shipped-vendor",
+        ("nuget", t / "net" / "obj" / "project.assets.json"): t / "net",
+        ("nuget", t / "tool" / "tool.deps.json"): t / "tool",
+        ("pub", t / "dart" / ".dart_tool" / "package_config.json"): t / "dart",
+        ("hex", t / "mix" / "deps"): t / "mix",
+        ("hex", t / "erl" / "_build" / "default" / "lib"): t / "erl",
+        ("swift", t / "swiftpkg" / ".build" / "workspace-state.json"): t / "swiftpkg",
+        ("go", t / "gomod" / "go.mod"): t / "gomod",
+        ("firefox", t / "ff" / "abc.default"): t / "ff" / "abc.default",
+        ("chromium", t / "ff" / "abc.default"): t / "ff" / "abc.default",
+    }
+    for (eco, site), origin in expected.items():
+        assert origin_of(eco, site) == origin, (eco, site)
+
+
+def test_scopers_refuse_sites_that_hold_no_installed_files(tmp_path):
+    t = tmp_path
+    (t / "net" / "packages").mkdir(parents=True)
+    dd = touch(t / "DerivedData" / "App-abc" / "SourcePackages" / "workspace-state.json")
+    for eco, site, reason in [
+        ("npm", touch(t / "a" / "package-lock.json"), "nothing is installed there"),
+        ("cargo", touch(t / "c" / "Cargo.lock"), "nothing is installed there"),
+        ("cargo", t / "no-lock" / "target", "nothing is installed there"),
+        ("ruby", touch(t / "r" / "Gemfile.lock"), "nothing is installed there"),
+        ("php", touch(t / "p" / "composer.lock"), "nothing is installed there"),
+        ("nuget", t / "net" / "packages", "legacy packages folder"),
+        ("nuget", touch(t / "n" / "packages.lock.json"), "nothing is installed there"),
+        ("pub", touch(t / "d" / "pubspec.lock"), "nothing is installed there"),
+        ("hex", touch(t / "h" / "mix.lock"), "nothing is installed there"),
+        ("swift", dd, "Xcode project"),
+        ("swift", touch(t / "s" / "Package.resolved"), "nothing is installed there"),
+        ("go", touch(t / "g" / "go.sum"), "nothing is installed there"),
+        ("firefox", t / "missing-profile", "nothing is installed there"),
+    ]:
+        assert reason in origin_of(eco, site), (eco, site)
+
+
+def test_check_plans_an_npm_purge_scoped_to_its_project(tmp_path):
+    touch(tmp_path / "app" / "package.json")
+    (tmp_path / "app" / "node_modules").mkdir()
+    plan = check(Target("npm", "left-pad", "1.3.0", str(tmp_path / "app" / "node_modules")),
+                 "5.5.0", "/bin/fetter")
+    assert isinstance(plan, Plan)
+    assert plan.purge_cmd == ["/bin/fetter", "-E", "npm", "--origin", str(tmp_path / "app"),
+                              "--cache-duration", "0", "--log", "purge-pattern", "--pattern",
+                              "left-pad-1.3.0"]
 
 
 # preview and log parsing ---------------------------------------------------------------
@@ -127,16 +232,50 @@ def test_parse_preview_and_refusal():
     assert "unexpected" in parse_preview("garbage line\n").refusal(t)
 
 
+LOG = "fetter: [1765900000.1s        ] [fetter::unpack_report] [ThreadId(3)] "
+
+
 def test_parse_purge_log():
     r = parse_purge_log(
-        'fetter: [1.2s   ] [fetter::unpack_report] [ThreadId(1)] Removing file: "/v/a"\n'
-        'fetter: [1.2s   ] [fetter::unpack_report] [ThreadId(1)] Removing directory: "/v/d"\n'
-        'fetter: [1.3s   ] [fetter::unpack_report] [ThreadId(1)] Failed to remove file "/v/b": '
-        'Permission denied (os error 13)\n'
-        "fetter: [1.3s] [fetter::scan_fs] something else\n")
+        f'{LOG}Removed "/v/a"\n'
+        f'{LOG}Removed "/v/d"\n'
+        f'{LOG}Failed to remove "/v/b": Permission denied (os error 13)\n'
+        "fetter: [1.3s] [fetter::scan_fs] something else\n"
+        "fetter: purge: 1 removed, 0 skipped, 1 failed\n"
+        "fetter: 1 package(s) could not be fully removed\n", code=1)
     assert (r.removed, r.failed, r.errors) == (2, 1, ["/v/b: Permission denied (os error 13)"])
-    assert not r.ok and parse_purge_log('Removing file: "/x"').ok
+    assert r.records == (1, 0, 1) and not r.ok and not r.error
     assert not parse_purge_log("").ok                     # nothing removed is not a success
+
+
+def test_parse_purge_log_success_with_notes():
+    r = parse_purge_log(
+        f'{LOG}Removed "/p/node_modules/left-pad"\n'
+        "fetter: npm: package-lock.json still lists them; `npm install` restores them\n"
+        "fetter: purge: 1 removed, 0 skipped, 0 failed\n")
+    assert r.ok and r.removed == 1 and r.records == (1, 0, 0)
+    assert r.notes == ["package-lock.json still lists them; `npm install` restores them"]
+
+
+def test_parse_purge_log_escaped_quotes_in_paths():
+    r = parse_purge_log(f'{LOG}Removed "/p/odd \\"name\\""\nfetter: purge: 1 removed, 0 skipped, 0 failed\n')
+    assert r.ok and r.removed == 1
+
+
+def test_parse_purge_log_skipped_only_is_not_ok():
+    r = parse_purge_log("fetter: purge: 0 removed, 1 skipped, 0 failed\n")
+    assert not r.ok and r.skipped == 1 and "kept by fetter" in r.error
+
+
+def test_parse_purge_log_nonzero_exit_without_detail():
+    r = parse_purge_log("fetter: something went wrong\n", code=2)
+    assert not r.ok and r.error == "purge failed (2): fetter: something went wrong"
+
+
+def test_parse_purge_log_a_record_that_failed_is_not_ok():
+    """A path removed but its package × site record failed (a shared path failed elsewhere)."""
+    r = parse_purge_log(f'{LOG}Removed "/v/a"\nfetter: purge: 0 removed, 0 skipped, 1 failed\n', 1)
+    assert not r.ok
 
 
 # against the fake fetter ---------------------------------------------------------------
@@ -146,7 +285,7 @@ async def test_preview_then_purge_removes_only_that_site(tmp_path):
     site2 = make_venv(tmp_path, "v2")
     fetter = fake_fetter(tmp_path)
     t = Target("python", "six", "1.16.0", str(site1))
-    plan = check(t, "5.1.0", fetter)
+    plan = check(t, "5.5.0", fetter)
     pv = await purge.preview(plan)
     assert pv.refusal(t) is None and len(pv.artifacts) == 4
     r = await purge.purge(plan)
@@ -161,16 +300,48 @@ async def test_preview_naming_another_site_is_refused(tmp_path, monkeypatch):
     other = make_venv(tmp_path, "system")
     monkeypatch.setenv("FAKE_PURGE_EXTRA_SITE", str(other))
     t = Target("python", "six", "1.16.0", str(site1))
-    pv = await purge.preview(check(t, "5.1.0", fake_fetter(tmp_path)))
+    pv = await purge.preview(check(t, "5.5.0", fake_fetter(tmp_path)))
     assert pv.refusal(t) == f"would also remove from {other}; not purged"
 
 
 async def test_failed_removals_are_reported(tmp_path, monkeypatch):
     site = make_venv(tmp_path)
     monkeypatch.setenv("FAKE_PURGE_FAIL", "1")
-    r = await purge.purge(check(Target("python", "six", "1.16.0", str(site)), "5.1.0",
+    r = await purge.purge(check(Target("python", "six", "1.16.0", str(site)), "5.5.0",
                                 fake_fetter(tmp_path)))
     assert (r.removed, r.failed, r.ok) == (0, 4, False)
+    assert r.records == (0, 0, 1) and not r.error
+
+
+async def test_skipped_package_is_reported(tmp_path, monkeypatch):
+    site = make_venv(tmp_path)
+    monkeypatch.setenv("FAKE_PURGE_SKIP", "1")
+    r = await purge.purge(check(Target("python", "six", "1.16.0", str(site)), "5.5.0",
+                                fake_fetter(tmp_path)))
+    assert not r.ok and r.skipped == 1 and "kept by fetter" in r.error
+    assert (site / "six-1.16.0.dist-info").exists()
+
+
+def make_npm(root: Path, name="app", packages=(("left-pad", "1.3.0"),)) -> Path:
+    """An npm project on disk: package.json and node_modules/<name>/package.json."""
+    proj = root / name
+    touch(proj / "package.json", "{}")
+    for n, v in packages:
+        touch(proj / "node_modules" / n / "package.json", f'{{"name": "{n}", "version": "{v}"}}')
+        touch(proj / "node_modules" / n / "index.js")
+    return proj / "node_modules"
+
+
+async def test_npm_preview_then_purge(tmp_path):
+    site = make_npm(tmp_path, "app")
+    other = make_npm(tmp_path, "other")
+    t = Target("npm", "left-pad", "1.3.0", str(site))
+    plan = check(t, "5.5.0", fake_fetter(tmp_path))
+    pv = await purge.preview(plan)
+    assert pv.refusal(t) is None and pv.artifacts == [str(site / "left-pad")]
+    r = await purge.purge(plan)
+    assert r.ok and r.removed == 1 and r.notes and "npm install" in r.notes[0]
+    assert not (site / "left-pad").exists() and (other / "left-pad").exists()
 
 
 async def test_run_reports_a_missing_binary(tmp_path):
@@ -185,11 +356,11 @@ def test_tilde_sites_resolve_for_the_stream_user(tmp_path, monkeypatch):
     make_venv(tmp_path, ".env311")
     t = Target("python", "six", "1.16.0", "~/.env311/lib/python3.12/site-packages")
     me = purge.current_user()
-    plan = check(t, "5.1.0", "/bin/fetter", stream_user=me)
+    plan = check(t, "5.5.0", "/bin/fetter", stream_user=me)
     assert isinstance(plan, Plan) and plan.scope.origin == tmp_path / ".env311"
     assert "--origin" in plan.purge_cmd and str(tmp_path / ".env311") in plan.purge_cmd
-    assert isinstance(check(t, "5.1.0", "/bin/fetter"), Plan)            # user not known
-    assert check(t, "5.1.0", "/bin/fetter", stream_user=me + "-other") == (
+    assert isinstance(check(t, "5.5.0", "/bin/fetter"), Plan)            # user not known
+    assert check(t, "5.5.0", "/bin/fetter", stream_user=me + "-other") == (
         f"~/.env311/lib/python3.12/site-packages is under {me}-other's home (reported by "
         f"their fetter), not {me}'s")
 

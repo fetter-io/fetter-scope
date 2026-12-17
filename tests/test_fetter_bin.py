@@ -2,6 +2,7 @@ import hashlib
 import io
 import json
 import subprocess
+import sys
 import zipfile
 from pathlib import Path
 from urllib.error import HTTPError
@@ -14,13 +15,12 @@ from fetter_scope.fetter_bin import InstallError
 
 from tests.conftest import fake_fetter
 
-FAKE_SCRIPT = "#!/bin/sh\necho 'fetter 5.1.0'\n"
 
 
 # resolve / probe -------------------------------------------------------------
 
 def test_resolve_home_ignores_path(home, tmp_path, monkeypatch):
-    fake_fetter(tmp_path / "pathbin" / "fetter", "5.1.0")
+    fake_fetter(tmp_path / "pathbin" / "fetter", "5.5.0")
     monkeypatch.setenv("PATH", str(tmp_path / "pathbin"))
     r = fetter_bin.resolve(FetterConfig(), home)
     assert r == fetter_bin.Resolved(home.fetter, configured=False)
@@ -44,14 +44,14 @@ def test_parse_version(text, expect):
 
 
 def test_probe_ok(tmp_path):
-    p = fetter_bin.probe(fake_fetter(tmp_path / "fetter", "5.1.2"))
-    assert p.ok and p.version == (5, 1, 2) and p.version_str == "5.1.2"
+    p = fetter_bin.probe(fake_fetter(tmp_path / "fetter", "5.5.2"))
+    assert p.ok and p.version == (5, 5, 2) and p.version_str == "5.5.2"
 
 
 def test_probe_old(tmp_path):
-    p = fetter_bin.probe(fake_fetter(tmp_path / "fetter", "3.1.0"))
-    assert not p.ok and p.version == (3, 1, 0)
-    assert "fetter 3.1.0" in p.error and "requires 5.1.0" in p.error
+    p = fetter_bin.probe(fake_fetter(tmp_path / "fetter", "5.4.1"))
+    assert not p.ok and p.version == (5, 4, 1)
+    assert "fetter 5.4.1" in p.error and "requires 5.5.0" in p.error
 
 
 def test_probe_missing(tmp_path):
@@ -96,7 +96,7 @@ def test_command_full():
 class Runner:
     """Stands in for subprocess.run: fakes `cargo install`, runs `--version` for real."""
 
-    def __init__(self, version="5.1.0", fail=False):
+    def __init__(self, version="5.5.0", fail=False):
         self.version, self.fail, self.calls = version, fail, []
 
     def __call__(self, cmd, **kw):
@@ -119,14 +119,14 @@ def test_install_cargo(home):
     msg = fetter_bin.install(home, run=run, which=lambda n: "/c/cargo", urlopen_=no_net)
     assert "crates.io" in msg
     cargo = run.calls[0]
-    assert cargo[:6] == ["/c/cargo", "install", "fetter", "--version", "=5.1.0", "--locked"]
+    assert cargo[:6] == ["/c/cargo", "install", "fetter", "--version", "=5.5.0", "--locked"]
     assert cargo[6] == "--root" and Path(cargo[7]).parent == home.root
-    assert fetter_bin.probe(home.fetter).version == (5, 1, 0)
+    assert fetter_bin.probe(home.fetter).version == (5, 5, 0)
     assert [p.name for p in home.root.iterdir()] == ["bin"]   # staging removed
 
 
 def test_install_noop_when_current(home):
-    fake_fetter(home.fetter, "5.1.0")
+    fake_fetter(home.fetter, "5.5.0")
     run = Runner()
     msg = fetter_bin.install(home, run=run, which=lambda n: "/c/cargo", urlopen_=no_net)
     assert "already installed" in msg
@@ -137,7 +137,7 @@ def test_install_replaces_old_and_force(home):
     fake_fetter(home.fetter, "4.0.0")
     run = Runner()
     fetter_bin.install(home, run=run, which=lambda n: "/c/cargo", urlopen_=no_net)
-    assert fetter_bin.probe(home.fetter).version == (5, 1, 0)
+    assert fetter_bin.probe(home.fetter).version == (5, 5, 0)
     run = Runner()
     fetter_bin.install(home, force=True, run=run, which=lambda n: "/c/cargo", urlopen_=no_net)
     assert any(c[1:2] == ["install"] for c in run.calls)
@@ -152,8 +152,8 @@ def test_install_cargo_fails_keeps_existing(home):
 
 
 def test_install_wrong_version(home):
-    with pytest.raises(InstallError, match="expected 5.1.0"):
-        fetter_bin.install(home, run=Runner("5.1.1"), which=lambda n: "/c/cargo")
+    with pytest.raises(InstallError, match="expected 5.5.0"):
+        fetter_bin.install(home, run=Runner("5.5.1"), which=lambda n: "/c/cargo")
     assert not home.fetter.exists()
 
 
@@ -170,20 +170,42 @@ class FakeResponse(io.BytesIO):
         self.close()
 
 
-def make_wheel(script=FAKE_SCRIPT, member="fetter-5.1.0.data/scripts/fetter") -> bytes:
+# fetter's wheel: a package (an extension module in the real one) and a console script. The
+# stand-in reads the process's arguments as fetter's Rust code does (`env::args().skip(1)`, here
+# `sys.orig_argv[1:]`), so the launcher must run as `python <script> args…`.
+FAKE_MODULE = """import sys
+
+def run_with_argv():
+    args = sys.orig_argv[1:]
+    if not args or not args[0].endswith("fetter"):
+        print(f"program name is {args[:1]}, not the launcher", file=sys.stderr)
+        sys.exit(2)
+    if args[1:] == ["--version"]:
+        print("fetter 5.5.0")
+"""
+ENTRY_POINTS = "[console_scripts]\nfetter=fetter:run_with_argv\n"
+
+
+def make_wheel(entry_points=ENTRY_POINTS, extra=()) -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
-        zf.writestr("fetter-5.1.0.dist-info/METADATA", "Name: fetter\n")
-        zf.writestr(member, script)
+        zf.writestr("fetter/__init__.py", FAKE_MODULE)
+        zf.writestr("fetter-5.5.0.dist-info/METADATA", "Name: fetter\n")
+        if entry_points is not None:
+            zf.writestr("fetter-5.5.0.dist-info/entry_points.txt", entry_points)
+        for name, data in extra:
+            zf.writestr(name, data)
     return buf.getvalue()
 
 
 def pypi(wheel: bytes, digest=None, status=200):
     meta = {"urls": [
-        {"packagetype": "sdist", "filename": "fetter-5.1.0.tar.gz", "url": "https://f/sdist"},
-        {"packagetype": "bdist_wheel", "filename": "fetter-5.1.0-py3-none-otherplat.whl",
+        {"packagetype": "sdist", "filename": "fetter-5.5.0.tar.gz", "url": "https://f/sdist"},
+        {"packagetype": "bdist_wheel", "filename": "fetter-5.5.0-py3-none-otherplat.whl",
          "url": "https://f/other", "digests": {"sha256": "0"}},
-        {"packagetype": "bdist_wheel", "filename": "fetter-5.1.0-py3-none-testplat.whl",
+        {"packagetype": "bdist_wheel", "filename": "fetter-5.5.0-cp27-cp27mu-testplat.whl",
+         "url": "https://f/old-python", "digests": {"sha256": "0"}},
+        {"packagetype": "bdist_wheel", "filename": "fetter-5.5.0-py3-none-testplat.whl",
          "url": "https://f/wheel",
          "digests": {"sha256": digest or hashlib.sha256(wheel).hexdigest()}},
     ]}
@@ -210,8 +232,36 @@ def test_install_pypi_fallback(home, testplat):
     u = pypi(make_wheel())
     msg = fetter_bin.install(home, run=Runner(), which=lambda n: None, urlopen_=u)
     assert "PyPI" in msg
-    assert u.seen == ["https://pypi.org/pypi/fetter/5.1.0/json", "https://f/wheel"]
-    assert fetter_bin.probe(home.fetter).version == (5, 1, 0)
+    assert u.seen == ["https://pypi.org/pypi/fetter/5.5.0/json", "https://f/wheel"]
+    # bin/fetter is the console script, run by this Python, importing the package from lib/
+    launcher = home.fetter.read_text()
+    assert launcher.startswith(f"#!{sys.executable}\n")
+    assert "from fetter import run_with_argv" in launcher
+    assert (home.fetter_lib / "fetter" / "__init__.py").is_file()
+    assert not (home.fetter_lib / "fetter-5.5.0.dist-info").exists()
+    assert fetter_bin.probe(home.fetter).version == (5, 5, 0)
+    assert not list(home.root.glob(".install-*"))
+
+
+def test_install_leaves_a_virtualenv_home_alone(home, testplat):
+    """A service installs into its virtualenv (`--home /opt/fetter-scope`): its lib/ holds
+    fetter-scope itself and must survive both install methods."""
+    site = home.root / "lib" / "python3.14" / "site-packages" / "fetter_scope"
+    site.mkdir(parents=True)
+    (site / "__init__.py").write_text("")
+    fetter_bin.install(home, method="pypi", run=Runner(), which=lambda n: None,
+                       urlopen_=pypi(make_wheel()))
+    assert (site / "__init__.py").is_file() and (home.root / "fetter-lib" / "fetter").is_dir()
+    fetter_bin.install(home, force=True, run=Runner(), which=lambda n: "/c/cargo", urlopen_=no_net)
+    assert (site / "__init__.py").is_file() and not (home.root / "fetter-lib").exists()
+
+
+def test_cargo_install_removes_the_pypi_package(home, testplat):
+    fetter_bin.install(home, method="pypi", run=Runner(), which=lambda n: None,
+                       urlopen_=pypi(make_wheel()))
+    assert home.fetter_lib.is_dir()
+    fetter_bin.install(home, force=True, run=Runner(), which=lambda n: "/c/cargo", urlopen_=no_net)
+    assert not home.fetter_lib.exists() and fetter_bin.probe(home.fetter).version == (5, 5, 0)
 
 
 def test_install_pypi_method_skips_cargo(home, testplat):
@@ -232,15 +282,45 @@ def test_install_pypi_bad_digest(home, testplat):
         fetter_bin.install(home, which=lambda n: None, urlopen_=pypi(make_wheel(), digest="ab"))
 
 
-def test_install_pypi_no_binary_in_wheel(home, testplat):
-    w = make_wheel(member="fetter/__init__.py")
-    with pytest.raises(InstallError, match="no fetter binary"):
+@pytest.mark.parametrize("entry_points", [None, "[console_scripts]\nother=x:y\n",
+                                          "[gui_scripts]\nfetter=fetter:run_with_argv\n"])
+def test_install_pypi_no_console_script_in_wheel(home, testplat, entry_points):
+    with pytest.raises(InstallError, match="defines no fetter console script"):
+        fetter_bin.install(home, which=lambda n: None, urlopen_=pypi(make_wheel(entry_points)))
+    assert not home.fetter.exists()
+
+
+def test_install_pypi_refuses_unsafe_paths(home, testplat):
+    w = make_wheel(extra=[("../escape.py", "x")])
+    with pytest.raises(InstallError, match="unsafe path"):
         fetter_bin.install(home, which=lambda n: None, urlopen_=pypi(w))
+    assert not (home.root / "escape.py").exists()
+
+
+def test_install_pypi_refuses_an_interpreter_path_with_spaces(home, testplat, monkeypatch):
+    monkeypatch.setattr(fetter_bin.sys, "executable", "/Applications/My Python/bin/python3")
+    with pytest.raises(InstallError, match="a path with spaces"):
+        fetter_bin.install(home, which=lambda n: None, urlopen_=no_net)
+
+
+@pytest.mark.parametrize("py,abi,version,expect", [
+    ("cp314", "cp314", (3, 14), True),
+    ("cp314", "cp314", (3, 15), False),
+    ("cp315", "cp315", (3, 14), False),
+    ("cp310", "abi3", (3, 14), True),
+    ("cp315", "abi3", (3, 14), False),
+    ("py3", "none", (3, 14), True),
+    ("cp27", "cp27mu", (3, 14), False),
+    ("cp313.cp314", "cp314", (3, 14), True),
+])
+def test_python_matches(monkeypatch, py, abi, version, expect):
+    monkeypatch.setattr(fetter_bin.sys, "version_info", (*version, 0, "final", 0))
+    assert fetter_bin._python_matches(py, abi) is expect
 
 
 def test_install_pypi_no_wheel_for_platform(home, monkeypatch):
     monkeypatch.setattr(fetter_bin, "_platform_matches", lambda tag: False)
-    with pytest.raises(InstallError, match="no fetter 5.1.0 wheel"):
+    with pytest.raises(InstallError, match="no fetter 5.5.0 wheel"):
         fetter_bin.install(home, which=lambda n: None, urlopen_=pypi(make_wheel()))
 
 

@@ -128,12 +128,12 @@ async def test_attach_follows_appended_file(tmp_path):
 async def test_launch_mode_runs_and_quits_cleanly(home):
     store = Store(home)
     runtime = Runtime(cmd(), store, out=None, timing=FAST, signals=False)
-    app = ScopeApp(Model(), runtime=runtime, store=store, fetter_version="5.1.0")
+    app = ScopeApp(Model(), runtime=runtime, store=store, fetter_version="5.5.0")
     runtime.tap = app.ingest
     async with app.run_test(size=SIZE) as pilot:
         await until(pilot, lambda: app.model.fetter == "running" and app.model.scans)
         await pilot.pause(0.6)
-        assert "fetter 5.1.0" in text(app, "#header") and "next scan" in text(app, "#header")
+        assert "fetter 5.5.0" in text(app, "#header") and "next scan" in text(app, "#header")
         await pilot.press("q")
         await until(pilot, lambda: runtime.supervisor.status == "stopped")
     kinds = [p.kind for p in store.iter_entries()]

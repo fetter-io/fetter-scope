@@ -163,7 +163,9 @@ def _purged(d: dict) -> list[Section]:
     """Packages removed on purpose (fetter's purge-pattern, from the TUI)."""
     items = [Item(title=f"{p.get('package')} ({p.get('ecosystem')})",
                   meta=f"{p.get('site')} · {when(p.get('time'))} · {p.get('removed') or 0} removed"
-                       + (f", {p['failed']} failed" if p.get("failed") else ""),
+                       + (f", {p['failed']} failed" if p.get("failed") else "")
+                       + (f", {p['skipped']} kept by fetter" if p.get("skipped") else "")
+                       + "".join(f" · {n}" for n in p.get("notes") or []),
                   tone="warn" if p.get("failed") else "")
              for p in d.get("purged") or []]
     return [Section("Purged", items, level=2)] if items else []

@@ -42,6 +42,13 @@ class Home:
         return self.bin_dir / ("fetter.exe" if sys.platform == "win32" else "fetter")
 
     @property
+    def fetter_lib(self) -> Path:
+        """fetter's Python package when installed from PyPI, imported by the `bin/fetter` launcher.
+        Not `lib/`: a service installs into its virtualenv (`--home /opt/fetter-scope`), whose
+        `lib/` holds fetter-scope itself."""
+        return self.root / "fetter-lib"
+
+    @property
     def events(self) -> Path:
         return self.root / "events"
 

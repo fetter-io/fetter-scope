@@ -317,3 +317,22 @@ def test_purges_are_listed_and_failures_are_problems():
     from fetter_scope import render
     text = render.text(d)
     assert "PURGED" in text.upper() and "six-1.16.0 (python)" in text and "2 purged packages" in text
+
+
+def test_purges_from_fetter_5_5_carry_notes_and_skips():
+    npm = own("purge", now=T0 + 5, ecosystem="npm", package="left-pad-1.3.0", site="/p/node_modules",
+              command=["fetter"], removed=1, failed=0, skipped=0, errors=[],
+              notes=["`npm install` restores them"]).event
+    kept = own("purge", now=T0 + 6, ecosystem="chromium", package="ext-1.0", site="/c/Default",
+               command=["fetter"], removed=0, failed=0, skipped=1, errors=[],
+               error="kept by fetter: an unpacked extension or development add-on is never purged").event
+    d = fold([npm, kept], T0, T0 + 10)
+    assert d["purged"][0]["notes"] == ["`npm install` restores them"] and "skipped" not in d["purged"][0]
+    assert d["purged"][1]["skipped"] == 1
+    assert [p["message"] for p in d["problems"]] == [
+        "purge of ext-1.0 from /c/Default: not removed (kept by fetter: an unpacked extension or "
+        "development add-on is never purged)"]
+    from fetter_scope import render
+    text = render.text(d)
+    assert "left-pad-1.3.0 (npm)" in text and "`npm install` restores them" in text
+    assert "1 kept by fetter" in text
